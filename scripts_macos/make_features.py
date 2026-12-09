@@ -1,5 +1,6 @@
 # scripts_macos/make_features.py
 
+import argparse
 import os
 import sys
 
@@ -19,6 +20,27 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(line_buffering=True, write_through=True)
 
 
+# Each feature set has its own input clips and its own output directory, so
+# any subset can be rebuilt while the others stay on disk.
+FEATURE_SETS = (
+    "generated",
+    "personal",
+    "reviewed_negative",
+    "generated_negative",
+    "boundary",
+)
+
+parser = argparse.ArgumentParser(description="Build augmented spectrogram feature sets.")
+parser.add_argument(
+    "--feature-set",
+    action="append",
+    choices=FEATURE_SETS,
+    default=None,
+    help="feature set to build; repeat to build several (default: all)",
+)
+selected_feature_sets = frozenset(parser.parse_args().feature_set or FEATURE_SETS)
+
+
 def validate(paths):
     for p in paths:
         if not os.path.exists(p):
@@ -35,24 +57,27 @@ background_paths = [
 validate(impulse_paths + background_paths)
 print("⏳ Preparing clip indexes and augmentation pipeline (please wait)…")
 
-tts_wav_count = len(list(Path("./generated_samples").glob("*.wav")))
-print(f"🎤 Generated sample count: {tts_wav_count}")
-
 # Process TTS generated samples (default)
-clips_tts = Clips(
-    input_directory="./generated_samples",
-    file_pattern="*.wav",
-    max_clip_duration_s=5,
-    remove_silence=True,
-    random_split_seed=10,
-    split_count=0.1,
-)
-if apply_speaker_splits(clips_tts, Path("generated_samples")):
-    print("✅ Generated voices use speaker-disjoint training, validation, and test sets")
+clips_tts = None
+if "generated" in selected_feature_sets:
+    tts_wav_count = len(list(Path("./generated_samples").glob("*.wav")))
+    print(f"🎤 Generated sample count: {tts_wav_count}")
+    clips_tts = Clips(
+        input_directory="./generated_samples",
+        file_pattern="*.wav",
+        max_clip_duration_s=5,
+        remove_silence=True,
+        random_split_seed=10,
+        split_count=0.1,
+    )
+    if apply_speaker_splits(clips_tts, Path("generated_samples")):
+        print("✅ Generated voices use speaker-disjoint training, validation, and test sets")
 
 # Process personal recordings if available (optional)
 clips_personal = None
-if os.path.exists("./personal_samples") and any(Path("./personal_samples").glob("*.wav")):
+if "personal" not in selected_feature_sets:
+    pass
+elif os.path.exists("./personal_samples") and any(Path("./personal_samples").glob("*.wav")):
     clips_personal = Clips(
         input_directory="./personal_samples",
         file_pattern="*.wav",
@@ -67,7 +92,9 @@ else:
 
 # Process reviewed false-positive samples if available (optional)
 clips_reviewed_negative = None
-if os.path.exists("./negative_samples") and any(Path("./negative_samples").glob("*.wav")):
+if "reviewed_negative" not in selected_feature_sets:
+    pass
+elif os.path.exists("./negative_samples") and any(Path("./negative_samples").glob("*.wav")):
     clips_reviewed_negative = Clips(
         input_directory="./negative_samples",
         file_pattern="*.wav",
@@ -85,7 +112,9 @@ else:
 # retain their stronger weight in the training configuration.
 clips_generated_negative = None
 generated_negative_dir = Path("./generated_negative_samples/combined")
-if generated_negative_dir.exists() and any(generated_negative_dir.glob("*.wav")):
+if "generated_negative" not in selected_feature_sets:
+    pass
+elif generated_negative_dir.exists() and any(generated_negative_dir.glob("*.wav")):
     clips_generated_negative = Clips(
         input_directory=str(generated_negative_dir),
         file_pattern="*.wav",
@@ -105,7 +134,9 @@ else:
 # decay as soon as command speech begins.
 clips_boundary_negative = None
 boundary_negative_dir = Path("./boundary_negative_samples")
-if boundary_negative_dir.exists() and any(boundary_negative_dir.glob("*.wav")):
+if "boundary" not in selected_feature_sets:
+    pass
+elif boundary_negative_dir.exists() and any(boundary_negative_dir.glob("*.wav")):
     clips_boundary_negative = Clips(
         input_directory=str(boundary_negative_dir),
         file_pattern="*.wav",
@@ -146,9 +177,6 @@ if (Path("generated_samples") / ".sample_metadata.jsonl").is_file():
             transform.min_semitones = -1.0
             transform.max_semitones = 1.0
 
-out_root = Path("generated_augmented_features")
-out_root.mkdir(exist_ok=True)
-
 split_cfg = {
     "training":   {"name": "train",      "repetition": 2, "slide_frames": 10},
     "validation": {"name": "validation", "repetition": 1, "slide_frames": 10},
@@ -184,14 +212,17 @@ def write_feature_mmap(*, clips, split, cfg, out_dir, source_label):
     )
 
 # Process TTS samples
-for split, cfg in split_cfg.items():
-    out_dir = out_root / split
-    out_dir.mkdir(parents=True, exist_ok=True)
-    print(f"🧪 Processing {split} (TTS) …")
-    print("⏳ Building spectrogram mmap; first progress update can take a moment…")
-    write_feature_mmap(
-        clips=clips_tts, split=split, cfg=cfg, out_dir=out_dir, source_label="TTS"
-    )
+if clips_tts is not None:
+    out_root = Path("generated_augmented_features")
+    out_root.mkdir(exist_ok=True)
+    for split, cfg in split_cfg.items():
+        out_dir = out_root / split
+        out_dir.mkdir(parents=True, exist_ok=True)
+        print(f"🧪 Processing {split} (TTS) …")
+        print("⏳ Building spectrogram mmap; first progress update can take a moment…")
+        write_feature_mmap(
+            clips=clips_tts, split=split, cfg=cfg, out_dir=out_dir, source_label="TTS"
+        )
 
 # Process personal samples if available
 if clips_personal is not None:

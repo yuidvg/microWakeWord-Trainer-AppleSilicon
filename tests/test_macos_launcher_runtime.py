@@ -1,4 +1,7 @@
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -83,6 +86,45 @@ class MacOSLauncherRuntimeTests(unittest.TestCase):
             "printf '%s' \"$BOUNDARY_ONLY\" | tr '[:upper:]' '[:lower:]'",
             self.train_script,
         )
+
+    def test_skip_boundary_and_boundary_only_are_mutually_exclusive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            environment = dict(os.environ)
+            environment["WAKEWORD_TRAINER_SUPPORT_DIR"] = directory
+            environment.pop("WAKEWORD_TRAINER_DATA_DIR", None)
+            for arguments, variables in (
+                (["--boundary-only", "--skip-boundary"], {}),
+                (["--skip-boundary"], {"MWW_BOUNDARY_ONLY": "1"}),
+                (["--boundary-only"], {"MWW_SKIP_BOUNDARY": "true"}),
+            ):
+                result = subprocess.run(
+                    ["bash", str(TRAIN_SCRIPT), "hey tater", "10", "10", *arguments],
+                    env={**environment, **variables},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("cannot be combined", result.stderr)
+
+    def test_skip_boundary_guards_every_boundary_stage(self):
+        script = self.train_script
+        self.assertIn('SKIP_BOUNDARY="${MWW_SKIP_BOUNDARY:-0}"', script)
+
+        def guarded(marker):
+            position = script.index(marker)
+            guard = script.rfind('if [[ "$SKIP_BOUNDARY" == "1" ]]; then', 0, position)
+            closed = script.find("\nfi\n", guard)
+            return guard != -1 and closed > position
+
+        for marker in (
+            "scripts_macos/prepare_wake_boundary_data.py",
+            "scripts_macos/write_boundary_training_yaml.py",
+            '--training_config="$BOUNDARY_CONFIG"',
+            'echo "🎯 Calibrating the per-word wake boundary threshold…"',
+        ):
+            self.assertTrue(guarded(marker), marker)
+        self.assertIn("package_boundary_args=(--skip-boundary)", script)
+        self.assertIn("! -name wake_boundary", script)
 
     def test_trainer_source_compiles(self):
         source = TRAINER_SOURCE.read_text(encoding="utf-8")

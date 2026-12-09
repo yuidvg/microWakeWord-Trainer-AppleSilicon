@@ -33,6 +33,7 @@ TTS_VOICE_COUNT="${MWW_TTS_VOICE_COUNT:-128}"
 CHILD_VOICE_MIX="${MWW_CHILD_VOICE_MIX:-balanced}"
 ARTIFACT_SLUG="${MWW_ARTIFACT_SLUG:-}"
 BOUNDARY_ONLY="${MWW_BOUNDARY_ONLY:-0}"
+SKIP_BOUNDARY="${MWW_SKIP_BOUNDARY:-0}"
 
 # Collect optional flags
 PIPER_MODELS=()
@@ -45,6 +46,7 @@ while [[ $# -gt 0 ]]; do
     --tts-voice-count) TTS_VOICE_COUNT="${2:-}"; shift 2 ;;
     --child-voice-mix) CHILD_VOICE_MIX="${2:-}"; shift 2 ;;
     --boundary-only) BOUNDARY_ONLY=1; shift ;;
+    --skip-boundary) SKIP_BOUNDARY=1; shift ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
 done
@@ -53,6 +55,14 @@ case "$(printf '%s' "$BOUNDARY_ONLY" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes|on) BOUNDARY_ONLY=1 ;;
   *) BOUNDARY_ONLY=0 ;;
 esac
+case "$(printf '%s' "$SKIP_BOUNDARY" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) SKIP_BOUNDARY=1 ;;
+  *) SKIP_BOUNDARY=0 ;;
+esac
+if [[ "$BOUNDARY_ONLY" == "1" && "$SKIP_BOUNDARY" == "1" ]]; then
+  echo "❌ --boundary-only and --skip-boundary cannot be combined." >&2
+  exit 2
+fi
 
 LANGUAGE="$(echo "${LANGUAGE}" | tr '[:upper:]' '[:lower:]')"
 if [[ -z "$LANGUAGE" ]]; then
@@ -91,6 +101,9 @@ if [[ "$CHILD_VOICE_MIX" == "balanced" && "$LANGUAGE" == "en" && "$TTS_MODE" != 
   echo "🗣️  TTS mode: $TTS_MODE (50% children, 10% teenagers, 40% adults; shared reference voices)"
 else
   echo "🗣️  TTS mode: $TTS_MODE (direct final-sample generation)"
+fi
+if [[ "$SKIP_BOUNDARY" == "1" ]]; then
+  echo "🧭 Skip-boundary mode: the wake-end boundary model, its data, and its bundle entry are left untouched."
 fi
 if [[ "$BOUNDARY_ONLY" == "1" ]]; then
   echo "🧭 Boundary-only mode: detector models will be preserved."
@@ -661,7 +674,12 @@ SAMPLE_CACHE_KEY="$(compute_sample_cache_key)"
 # ── (A) clean previous run artifacts that must always be rebuilt ─────────────
 echo "🧹 Cleaning previous training outputs…"
 rm -f training_parameters.yaml
-if [[ "$BOUNDARY_ONLY" != "1" ]]; then
+if [[ "$SKIP_BOUNDARY" == "1" ]]; then
+  # Rebuild the detector workspace only; a retained boundary workspace stays.
+  if [[ -d trained_models ]]; then
+    find trained_models -mindepth 1 -maxdepth 1 ! -name wake_boundary -exec rm -rf {} +
+  fi
+elif [[ "$BOUNDARY_ONLY" != "1" ]]; then
   rm -rf trained_models
 fi
 echo "✅ Training outputs cleared."
@@ -787,18 +805,28 @@ else
   echo "ℹ️ No personal samples uploaded; skipping silence trimming."
 fi
 
-echo "🧭 Building wake-end hard negatives for the boundary model…"
-"$PY" "$SOURCE_DIR/scripts_macos/prepare_wake_boundary_data.py" \
-  --positive-dir "generated_samples" \
-  --positive-dir "personal_samples" \
-  --output-dir "boundary_negative_samples" \
-  --variants 2
+if [[ "$SKIP_BOUNDARY" == "1" ]]; then
+  echo "ℹ️ Skipping wake-end hard negatives (--skip-boundary)."
+else
+  echo "🧭 Building wake-end hard negatives for the boundary model…"
+  "$PY" "$SOURCE_DIR/scripts_macos/prepare_wake_boundary_data.py" \
+    --positive-dir "generated_samples" \
+    --positive-dir "personal_samples" \
+    --output-dir "boundary_negative_samples" \
+    --variants 2
+fi
 
 # ── (F) build augmenter + spectrogram feature mmaps ───────────────────────────
 PERSONAL_CACHE_KEY="$(compute_personal_cache_key)"
 REVIEWED_NEGATIVE_CACHE_KEY="$(compute_reviewed_negative_cache_key)"
 GENERATED_NEGATIVE_CACHE_KEY="$(compute_generated_negative_cache_key)"
-BOUNDARY_NEGATIVE_CACHE_KEY="$(compute_boundary_negative_cache_key)"
+if [[ "$SKIP_BOUNDARY" == "1" ]]; then
+  # The boundary corpus is not an input of this run, so it must not decide
+  # whether the detector feature sets are reused.
+  BOUNDARY_NEGATIVE_CACHE_KEY="skipped"
+else
+  BOUNDARY_NEGATIVE_CACHE_KEY="$(compute_boundary_negative_cache_key)"
+fi
 SAMPLE_CACHE_STAMP="$(read_cache_key "$SAMPLE_CACHE_STAMP_FILE")"
 FEATURE_CACHE_KEY="$(compute_feature_cache_key "${SAMPLE_CACHE_KEY}:${SAMPLE_CACHE_STAMP}" "$PERSONAL_CACHE_KEY" "$REVIEWED_NEGATIVE_CACHE_KEY" "$GENERATED_NEGATIVE_CACHE_KEY" "$BOUNDARY_NEGATIVE_CACHE_KEY")"
 feature_cache_hit=false
@@ -841,7 +869,12 @@ if features_dir_ready "generated_augmented_features" && [[ -n "$cached_feature_k
     generated_negative_feature_cache_ok=true
   fi
 
-  if [[ "$personal_feature_cache_ok" == "true" && "$reviewed_negative_feature_cache_ok" == "true" && "$generated_negative_feature_cache_ok" == "true" ]] && features_dir_ready "boundary_negative_features"; then
+  boundary_feature_cache_ok=false
+  if [[ "$SKIP_BOUNDARY" == "1" ]] || features_dir_ready "boundary_negative_features"; then
+    boundary_feature_cache_ok=true
+  fi
+
+  if [[ "$personal_feature_cache_ok" == "true" && "$reviewed_negative_feature_cache_ok" == "true" && "$generated_negative_feature_cache_ok" == "true" && "$boundary_feature_cache_ok" == "true" ]]; then
     feature_cache_hit=true
   fi
 fi
@@ -849,12 +882,24 @@ fi
 if [[ "$feature_cache_hit" == "true" ]]; then
   echo "✅ Reusing augmented feature caches for the current wake word, personal samples, and hard negatives."
 else
-  if [[ -d "generated_augmented_features" || -d "personal_augmented_features" || -d "reviewed_negative_features" || -d "generated_negative_features" || -d "boundary_negative_features" ]]; then
+  feature_set_args=(--feature-set generated --feature-set personal --feature-set reviewed_negative --feature-set generated_negative)
+  stale_feature_dirs=(generated_augmented_features personal_augmented_features reviewed_negative_features generated_negative_features)
+  if [[ "$SKIP_BOUNDARY" != "1" ]]; then
+    feature_set_args+=(--feature-set boundary)
+    stale_feature_dirs+=(boundary_negative_features)
+  fi
+  stale_feature_dir_found=false
+  for stale_feature_dir in "${stale_feature_dirs[@]}"; do
+    if [[ -d "$stale_feature_dir" ]]; then
+      stale_feature_dir_found=true
+    fi
+  done
+  if [[ "$stale_feature_dir_found" == "true" ]]; then
     echo "♻️ Feature cache changed; rebuilding augmented features."
-    rm -rf generated_augmented_features personal_augmented_features reviewed_negative_features generated_negative_features boundary_negative_features
+    rm -rf "${stale_feature_dirs[@]}"
   fi
   echo "🧪 Building augmented feature sets…"
-  "$PY" "$SOURCE_DIR/scripts_macos/make_features.py"
+  "$PY" "$SOURCE_DIR/scripts_macos/make_features.py" "${feature_set_args[@]}"
   write_cache_key "$FEATURE_CACHE_KEY_FILE" "$FEATURE_CACHE_KEY"
   if [[ "$PERSONAL_CACHE_KEY" != "none" && -d "personal_augmented_features" ]]; then
     write_cache_key "$PERSONAL_FEATURE_CACHE_KEY_FILE" "$FEATURE_CACHE_KEY"
@@ -921,55 +966,59 @@ fi
 BOUNDARY_CONFIG="boundary_training_parameters.yaml"
 BOUNDARY_MODEL="trained_models/wake_boundary/tflite_stream_state_internal_quant/stream_state_internal_quant.tflite"
 BOUNDARY_CALIBRATION_JSON="trained_models/wake_boundary/tflite_stream_state_internal_quant/boundary_calibration.json"
-echo "🧭 Training dedicated wake-end boundary model…"
-rm -rf trained_models/wake_boundary
-"$PY" "$SOURCE_DIR/scripts_macos/write_boundary_training_yaml.py" \
-  --source "training_parameters.yaml" \
-  --output "$BOUNDARY_CONFIG" \
-  --train-dir "trained_models/wake_boundary" \
-  --features-dir "boundary_negative_features" \
-  --steps "${MWW_BOUNDARY_TRAINING_STEPS:-20000}"
-"$PY" -m microwakeword.model_train_eval \
-  --training_config="$BOUNDARY_CONFIG" \
-  --train 1 \
-  --restore_checkpoint 1 \
-  --test_tf_nonstreaming 0 \
-  --test_tflite_nonstreaming 0 \
-  --test_tflite_nonstreaming_quantized 0 \
-  --test_tflite_streaming 0 \
-  --test_tflite_streaming_quantized 1 \
-  --use_weights "best_weights" \
-  mixednet \
-  --pointwise_filters "128,128,128,128" \
-  --repeat_in_block "1,1,1,1" \
-  --mixconv_kernel_sizes "[5], [7,11], [9,15], [23]" \
-  --residual_connection "0,0,0,0" \
-  --first_conv_filters 64 \
-  --first_conv_kernel_size 5 \
-  --stride 2
-if [[ ! -f "$BOUNDARY_MODEL" ]]; then
-  echo "❌ Dedicated wake boundary model was not exported: $BOUNDARY_MODEL"
-  exit 1
-fi
-if (( $(wc -c < "$BOUNDARY_MODEL") > 204800 )); then
-  echo "❌ Dedicated wake boundary model exceeds the 200 KiB Echo contract: $BOUNDARY_MODEL" >&2
-  exit 1
-fi
-
-echo "🎯 Calibrating the per-word wake boundary threshold…"
-if "$PY" "$SOURCE_DIR/scripts_macos/calibrate_detector.py" \
-  --training-config "trained_models/wakeword/training_config.yaml" \
-  --model "$BOUNDARY_MODEL" \
-  --output "$BOUNDARY_CALIBRATION_JSON" \
-  --target-faph "${MWW_BOUNDARY_CALIBRATION_TARGET_FAPH:-1.0}" \
-  --recall-margin "${MWW_BOUNDARY_CALIBRATION_RECALL_MARGIN:-0.01}" \
-  --window-sizes "1" \
-  --cutoff-min "${MWW_BOUNDARY_CALIBRATION_CUTOFF_MIN:-0.50}" \
-  --cutoff-max "${MWW_BOUNDARY_CALIBRATION_CUTOFF_MAX:-0.99}"; then
-  echo "✅ Wake boundary calibration complete."
+if [[ "$SKIP_BOUNDARY" == "1" ]]; then
+  echo "ℹ️ Skipping wake-end boundary training and calibration (--skip-boundary)."
 else
-  echo "⚠️ Wake boundary calibration failed; packaging with threshold 0.80."
-  rm -f "$BOUNDARY_CALIBRATION_JSON"
+  echo "🧭 Training dedicated wake-end boundary model…"
+  rm -rf trained_models/wake_boundary
+  "$PY" "$SOURCE_DIR/scripts_macos/write_boundary_training_yaml.py" \
+    --source "training_parameters.yaml" \
+    --output "$BOUNDARY_CONFIG" \
+    --train-dir "trained_models/wake_boundary" \
+    --features-dir "boundary_negative_features" \
+    --steps "${MWW_BOUNDARY_TRAINING_STEPS:-20000}"
+  "$PY" -m microwakeword.model_train_eval \
+    --training_config="$BOUNDARY_CONFIG" \
+    --train 1 \
+    --restore_checkpoint 1 \
+    --test_tf_nonstreaming 0 \
+    --test_tflite_nonstreaming 0 \
+    --test_tflite_nonstreaming_quantized 0 \
+    --test_tflite_streaming 0 \
+    --test_tflite_streaming_quantized 1 \
+    --use_weights "best_weights" \
+    mixednet \
+    --pointwise_filters "128,128,128,128" \
+    --repeat_in_block "1,1,1,1" \
+    --mixconv_kernel_sizes "[5], [7,11], [9,15], [23]" \
+    --residual_connection "0,0,0,0" \
+    --first_conv_filters 64 \
+    --first_conv_kernel_size 5 \
+    --stride 2
+  if [[ ! -f "$BOUNDARY_MODEL" ]]; then
+    echo "❌ Dedicated wake boundary model was not exported: $BOUNDARY_MODEL"
+    exit 1
+  fi
+  if (( $(wc -c < "$BOUNDARY_MODEL") > 204800 )); then
+    echo "❌ Dedicated wake boundary model exceeds the 200 KiB Echo contract: $BOUNDARY_MODEL" >&2
+    exit 1
+  fi
+
+  echo "🎯 Calibrating the per-word wake boundary threshold…"
+  if "$PY" "$SOURCE_DIR/scripts_macos/calibrate_detector.py" \
+    --training-config "trained_models/wakeword/training_config.yaml" \
+    --model "$BOUNDARY_MODEL" \
+    --output "$BOUNDARY_CALIBRATION_JSON" \
+    --target-faph "${MWW_BOUNDARY_CALIBRATION_TARGET_FAPH:-1.0}" \
+    --recall-margin "${MWW_BOUNDARY_CALIBRATION_RECALL_MARGIN:-0.01}" \
+    --window-sizes "1" \
+    --cutoff-min "${MWW_BOUNDARY_CALIBRATION_CUTOFF_MIN:-0.50}" \
+    --cutoff-max "${MWW_BOUNDARY_CALIBRATION_CUTOFF_MAX:-0.99}"; then
+    echo "✅ Wake boundary calibration complete."
+  else
+    echo "⚠️ Wake boundary calibration failed; packaging with threshold 0.80."
+    rm -f "$BOUNDARY_CALIBRATION_JSON"
+  fi
 fi
 
 # ── (J) calibrate detector metadata ────────────────────────────────────────────
@@ -1003,14 +1052,18 @@ if [[ "$BOUNDARY_ONLY" == "1" ]]; then
     --model "$BOUNDARY_MODEL" \
     --calibration "$BOUNDARY_CALIBRATION_JSON"
 else
+  if [[ "$SKIP_BOUNDARY" == "1" ]]; then
+    package_boundary_args=(--skip-boundary)
+  else
+    package_boundary_args=(--boundary-model "$BOUNDARY_MODEL" --boundary-calibration "$BOUNDARY_CALIBRATION_JSON")
+  fi
   "$PY" "$SOURCE_DIR/scripts_macos/package_model.py" \
     "$TARGET_WORD" \
     "$LANGUAGE" \
     "$CALIBRATION_JSON" \
     --output-dir "${TRAINED_WAKE_WORDS_DIR:-trained_wake_words}" \
     --artifact-slug "$ARTIFACT_SLUG" \
-    --boundary-model "$BOUNDARY_MODEL" \
-    --boundary-calibration "$BOUNDARY_CALIBRATION_JSON" \
+    "${package_boundary_args[@]}" \
     --name-by-wake-word
 fi
 
