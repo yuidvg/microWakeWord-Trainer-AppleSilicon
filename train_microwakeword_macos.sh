@@ -525,15 +525,9 @@ if [[ ${#PIPER_MODELS[@]} -eq 0 ]]; then
   fi
 fi
 
-count_matching_files() {
-  local dir="$1"
-  local pattern="$2"
-  if [[ -d "$dir" ]]; then
-    find "$dir" -type f -name "$pattern" 2>/dev/null | wc -l | tr -d ' '
-  else
-    echo "0"
-  fi
-}
+# count_matching_files, features_dir_ready, read_cache_key, write_cache_key,
+# and the per-feature-set cache planning live in this file.
+source "$SOURCE_DIR/scripts_macos/feature_cache.sh"
 
 dir_has_matching_files() {
   local dir="$1"
@@ -543,25 +537,6 @@ dir_has_matching_files() {
     first_match=$(find "$dir" -type f -name "$pattern" -print -quit 2>/dev/null || true)
   fi
   [[ -n "$first_match" ]]
-}
-
-features_dir_ready() {
-  local dir="$1"
-  [[ -d "$dir/training" && -d "$dir/validation" && -d "$dir/testing" ]]
-}
-
-read_cache_key() {
-  local key_file="$1"
-  if [[ -f "$key_file" ]]; then
-    tr -d '\n' < "$key_file"
-  fi
-}
-
-write_cache_key() {
-  local key_file="$1"
-  local key_value="$2"
-  mkdir -p "$(dirname "$key_file")"
-  printf '%s\n' "$key_value" > "$key_file"
 }
 
 compute_sample_cache_key() {
@@ -643,32 +618,8 @@ compute_boundary_negative_cache_key() {
   shasum -a 256 "boundary_negative_samples/.generation_manifest.json" | awk '{print $1}'
 }
 
-compute_feature_cache_key() {
-  local sample_key="$1"
-  local personal_key="$2"
-  local reviewed_negative_key="$3"
-  local generated_negative_key="$4"
-  local boundary_negative_key="$5"
-  {
-    printf 'sample_key=%s\n' "$sample_key"
-    printf 'personal_key=%s\n' "$personal_key"
-    printf 'reviewed_negative_key=%s\n' "$reviewed_negative_key"
-    printf 'generated_negative_key=%s\n' "$generated_negative_key"
-    printf 'boundary_negative_key=%s\n' "$boundary_negative_key"
-    stat -f 'feature_script=%N:%m:%z' "$SOURCE_DIR/scripts_macos/make_features.py"
-    stat -f 'speaker_split_script=%N:%m:%z' "$SOURCE_DIR/voice_mix.py"
-    for dataset_dir in mit_rirs audioset_16k fma_16k chime_16k; do
-      printf '%s=%s\n' "$dataset_dir" "$(count_matching_files "$dataset_dir" '*.wav')"
-    done
-  } | shasum -a 256 | awk '{print $1}'
-}
-
 SAMPLE_CACHE_KEY_FILE="generated_samples/.cache_key"
 SAMPLE_CACHE_STAMP_FILE="generated_samples/.cache_stamp"
-FEATURE_CACHE_KEY_FILE="generated_augmented_features/.cache_key"
-PERSONAL_FEATURE_CACHE_KEY_FILE="personal_augmented_features/.cache_key"
-REVIEWED_NEGATIVE_FEATURE_CACHE_KEY_FILE="reviewed_negative_features/.cache_key"
-GENERATED_NEGATIVE_FEATURE_CACHE_KEY_FILE="generated_negative_features/.cache_key"
 SAMPLE_CACHE_KEY="$(compute_sample_cache_key)"
 
 # ── (A) clean previous run artifacts that must always be rebuilt ─────────────
@@ -820,96 +771,29 @@ fi
 PERSONAL_CACHE_KEY="$(compute_personal_cache_key)"
 REVIEWED_NEGATIVE_CACHE_KEY="$(compute_reviewed_negative_cache_key)"
 GENERATED_NEGATIVE_CACHE_KEY="$(compute_generated_negative_cache_key)"
-if [[ "$SKIP_BOUNDARY" == "1" ]]; then
-  # The boundary corpus is not an input of this run, so it must not decide
-  # whether the detector feature sets are reused.
-  BOUNDARY_NEGATIVE_CACHE_KEY="skipped"
-else
-  BOUNDARY_NEGATIVE_CACHE_KEY="$(compute_boundary_negative_cache_key)"
-fi
+BOUNDARY_NEGATIVE_CACHE_KEY="$(compute_boundary_negative_cache_key)"
 SAMPLE_CACHE_STAMP="$(read_cache_key "$SAMPLE_CACHE_STAMP_FILE")"
-FEATURE_CACHE_KEY="$(compute_feature_cache_key "${SAMPLE_CACHE_KEY}:${SAMPLE_CACHE_STAMP}" "$PERSONAL_CACHE_KEY" "$REVIEWED_NEGATIVE_CACHE_KEY" "$GENERATED_NEGATIVE_CACHE_KEY" "$BOUNDARY_NEGATIVE_CACHE_KEY")"
-feature_cache_hit=false
-cached_feature_key="$(read_cache_key "$FEATURE_CACHE_KEY_FILE")"
-cached_personal_feature_key="$(read_cache_key "$PERSONAL_FEATURE_CACHE_KEY_FILE")"
-cached_reviewed_negative_feature_key="$(read_cache_key "$REVIEWED_NEGATIVE_FEATURE_CACHE_KEY_FILE")"
-cached_generated_negative_feature_key="$(read_cache_key "$GENERATED_NEGATIVE_FEATURE_CACHE_KEY_FILE")"
+FEATURE_COMMON_KEY="$(compute_feature_common_key)"
 
-if features_dir_ready "generated_augmented_features" && [[ -n "$cached_feature_key" && "$cached_feature_key" == "$FEATURE_CACHE_KEY" ]]; then
-  personal_feature_cache_ok=false
-  if [[ "$PERSONAL_CACHE_KEY" == "none" ]]; then
-    personal_feature_cache_ok=true
-    if [[ -d "personal_augmented_features" ]]; then
-      echo "♻️ Removing stale personal feature cache (no personal samples present)."
-      rm -rf personal_augmented_features
-    fi
-  elif features_dir_ready "personal_augmented_features" && [[ -n "$cached_personal_feature_key" && "$cached_personal_feature_key" == "$FEATURE_CACHE_KEY" ]]; then
-    personal_feature_cache_ok=true
-  fi
-
-  reviewed_negative_feature_cache_ok=false
-  if [[ "$REVIEWED_NEGATIVE_CACHE_KEY" == "none" ]]; then
-    reviewed_negative_feature_cache_ok=true
-    if [[ -d "reviewed_negative_features" ]]; then
-      echo "♻️ Removing stale reviewed negative feature cache (no reviewed negative samples present)."
-      rm -rf reviewed_negative_features
-    fi
-  elif features_dir_ready "reviewed_negative_features" && [[ -n "$cached_reviewed_negative_feature_key" && "$cached_reviewed_negative_feature_key" == "$FEATURE_CACHE_KEY" ]]; then
-    reviewed_negative_feature_cache_ok=true
-  fi
-
-  generated_negative_feature_cache_ok=false
-  if [[ "$GENERATED_NEGATIVE_CACHE_KEY" == "none" ]]; then
-    generated_negative_feature_cache_ok=true
-    if [[ -d "generated_negative_features" ]]; then
-      echo "♻️ Removing stale generated hard-negative feature cache (no phrases selected)."
-      rm -rf generated_negative_features
-    fi
-  elif features_dir_ready "generated_negative_features" && [[ -n "$cached_generated_negative_feature_key" && "$cached_generated_negative_feature_key" == "$FEATURE_CACHE_KEY" ]]; then
-    generated_negative_feature_cache_ok=true
-  fi
-
-  boundary_feature_cache_ok=false
-  if [[ "$SKIP_BOUNDARY" == "1" ]] || features_dir_ready "boundary_negative_features"; then
-    boundary_feature_cache_ok=true
-  fi
-
-  if [[ "$personal_feature_cache_ok" == "true" && "$reviewed_negative_feature_cache_ok" == "true" && "$generated_negative_feature_cache_ok" == "true" && "$boundary_feature_cache_ok" == "true" ]]; then
-    feature_cache_hit=true
-  fi
+# Each call reuses that feature set or queues it in PLANNED_FEATURE_SETS.
+plan_feature_set generated generated_augmented_features "${SAMPLE_CACHE_KEY}:${SAMPLE_CACHE_STAMP}"
+plan_feature_set personal personal_augmented_features "$PERSONAL_CACHE_KEY"
+plan_feature_set reviewed_negative reviewed_negative_features "$REVIEWED_NEGATIVE_CACHE_KEY"
+plan_feature_set generated_negative generated_negative_features "$GENERATED_NEGATIVE_CACHE_KEY"
+if [[ "$SKIP_BOUNDARY" != "1" ]]; then
+  plan_feature_set boundary boundary_negative_features "$BOUNDARY_NEGATIVE_CACHE_KEY"
 fi
 
-if [[ "$feature_cache_hit" == "true" ]]; then
-  echo "✅ Reusing augmented feature caches for the current wake word, personal samples, and hard negatives."
+if [[ ${#PLANNED_FEATURE_SETS[@]} -eq 0 ]]; then
+  echo "✅ Reusing every augmented feature set."
 else
-  feature_set_args=(--feature-set generated --feature-set personal --feature-set reviewed_negative --feature-set generated_negative)
-  stale_feature_dirs=(generated_augmented_features personal_augmented_features reviewed_negative_features generated_negative_features)
-  if [[ "$SKIP_BOUNDARY" != "1" ]]; then
-    feature_set_args+=(--feature-set boundary)
-    stale_feature_dirs+=(boundary_negative_features)
-  fi
-  stale_feature_dir_found=false
-  for stale_feature_dir in "${stale_feature_dirs[@]}"; do
-    if [[ -d "$stale_feature_dir" ]]; then
-      stale_feature_dir_found=true
-    fi
+  feature_set_args=()
+  for planned_feature_set in "${PLANNED_FEATURE_SETS[@]}"; do
+    feature_set_args+=(--feature-set "$planned_feature_set")
   done
-  if [[ "$stale_feature_dir_found" == "true" ]]; then
-    echo "♻️ Feature cache changed; rebuilding augmented features."
-    rm -rf "${stale_feature_dirs[@]}"
-  fi
-  echo "🧪 Building augmented feature sets…"
+  echo "🧪 Building augmented feature sets: ${PLANNED_FEATURE_SETS[*]}"
   "$PY" "$SOURCE_DIR/scripts_macos/make_features.py" "${feature_set_args[@]}"
-  write_cache_key "$FEATURE_CACHE_KEY_FILE" "$FEATURE_CACHE_KEY"
-  if [[ "$PERSONAL_CACHE_KEY" != "none" && -d "personal_augmented_features" ]]; then
-    write_cache_key "$PERSONAL_FEATURE_CACHE_KEY_FILE" "$FEATURE_CACHE_KEY"
-  fi
-  if [[ "$REVIEWED_NEGATIVE_CACHE_KEY" != "none" && -d "reviewed_negative_features" ]]; then
-    write_cache_key "$REVIEWED_NEGATIVE_FEATURE_CACHE_KEY_FILE" "$FEATURE_CACHE_KEY"
-  fi
-  if [[ "$GENERATED_NEGATIVE_CACHE_KEY" != "none" && -d "generated_negative_features" ]]; then
-    write_cache_key "$GENERATED_NEGATIVE_FEATURE_CACHE_KEY_FILE" "$FEATURE_CACHE_KEY"
-  fi
+  write_planned_feature_cache_keys
 fi
 
 # ── (G) download precomputed negative spectrograms ────────────────────────────

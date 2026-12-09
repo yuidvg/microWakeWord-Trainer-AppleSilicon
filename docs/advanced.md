@@ -334,6 +334,8 @@ The first training run downloads and prepares the training datasets when they ar
 
 Model downloads, completed generated corpora, and feature caches are reused when the selected language, wake word, TTS mode, and sample inputs have not changed. Updating the macOS app does not invalidate a matching TTS corpus; only a meaningful generation input change or an incomplete corpus rebuilds it.
 
+Augmented features are cached per feature set: generated positives, personal samples, reviewed negatives, generated near-miss negatives, and wake-boundary examples each carry their own `.cache_key`. Adding or changing recordings in `personal_samples/` or `negative_samples/` rebuilds only that set (and the boundary set, which is derived from the positives); the generated-speech features stay. A change to `make_features.py`, `voice_mix.py`, or the augmentation datasets rebuilds every set. The first run after updating from a version with a single shared key rebuilds every set once.
+
 ## Output Files
 
 Successful runs produce the selected firmware-ready artifacts in:
