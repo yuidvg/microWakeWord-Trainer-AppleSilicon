@@ -211,14 +211,6 @@ need retraining for this publishing fix.
 
 Boundary-only mode requires the retained detector training config from an earlier full MicroWakeWord run.
 
-The opposite case, a detector-only run, is `--skip-boundary` (or `MWW_SKIP_BOUNDARY=1`). It is off by default. Use it when the consumer reads only `<wake_word>.tflite` and `<wake_word>.esphome.json`, for example ESPHome's `micro_wake_word`:
-
-```bash
-./train_microwakeword_macos.sh "hey tater" 50000 100 --skip-boundary
-```
-
-A skip-boundary run does not build wake-end hard negatives or their features, and does not train, calibrate, or publish a boundary model. Everything a previous run left for the boundary stays as it is: `boundary_negative_samples/`, `boundary_negative_features/`, `trained_models/wake_boundary/`, `<wake_word>.boundary.tflite`, and the bundle's `wake_boundary` entry. A bundle that never had a boundary model is written without that entry. The flag cannot be combined with `--boundary-only`.
-
 Reviewed negative samples are included as a separate hard-negative feature set when present, so false wakes from your real devices can make the next model more selective.
 
 The first OWW or NWW run downloads its separate trainer stack and caches it for later runs. NanoWakeWord reuses this trainer's direct-generated positive TTS corpus, then adds personal positives, reviewed negatives, and NanoWakeWord's own adversarial negatives and held-out validation clips. CNN is the lightweight default architecture; GRU may be selected by itself or alongside CNN. The streaming gate automatically calibrates threshold and consecutive-hit patience, and the validated policy is stored with each model in the bundle. Each successful stage updates only its section of the canonical Tater bundle, so mix-and-match runs preserve other valid models already built for the phrase while removing obsolete NWW architectures.
@@ -333,8 +325,6 @@ useful separate follow-up.
 The first training run downloads and prepares the training datasets when they are missing. After the datasets are prepared, later runs reuse the local copies.
 
 Model downloads, completed generated corpora, and feature caches are reused when the selected language, wake word, TTS mode, and sample inputs have not changed. Updating the macOS app does not invalidate a matching TTS corpus; only a meaningful generation input change or an incomplete corpus rebuilds it.
-
-Augmented features are cached per feature set: generated positives, personal samples, reviewed negatives, generated near-miss negatives, and wake-boundary examples each carry their own `.cache_key`. Adding or changing recordings in `personal_samples/` or `negative_samples/` rebuilds only that set (and the boundary set, which is derived from the positives); the generated-speech features stay. A change to `make_features.py`, `voice_mix.py`, or the augmentation datasets rebuilds every set. The first run after updating from a version with a single shared key rebuilds every set once.
 
 ## Output Files
 
