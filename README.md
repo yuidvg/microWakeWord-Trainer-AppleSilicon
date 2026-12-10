@@ -160,6 +160,30 @@ back to Tater or the bridge automatically. The bridge's
 [trainer-link guide](https://github.com/TaterTotterson/Tater-Home-Assistant-Satellites/blob/main/docs/user-guide.md#link-the-wake-word-trainer)
 explains pairing and how publishing changes the shared wake profile.
 
+## Train with Nix and keep recordings private
+
+If you use Nix, the flake in this repository trains the MicroWakeWord
+detector as build stages. A stage runs again only when its inputs changed,
+so adding one recording does not rebuild the generated-speech features.
+
+Everything computed from your recordings is kept in a private store in your
+home directory, not in `/nix/store`, which every account on the Mac can read.
+
+```bash
+nix run --impure .#train -- --private-store ~/.local/share/mww-private --out ./models --personal ./personal_samples --negative ./negative_samples
+```
+
+To delete everything derived from your recordings:
+
+```bash
+nix run --impure .#train -- --private-store ~/.local/share/mww-private --delete-private-store
+```
+
+`.#train` is defined in a small flake of your own. The
+[Nix guide](docs/nix.md) shows that flake and covers
+[handling confidential recordings](docs/nix.md#confidential-recordings) and
+[deleting data](docs/nix.md#delete).
+
 ## Your data and more help
 
 The default data folder is `~/.taterwakewordtrainer/app/current`; use the app
@@ -170,6 +194,7 @@ versions and recordings are separate from rebuildable training data; read each
 category before deleting it.
 
 - [Advanced guide](docs/advanced.md) — source setup, sample formats, Auto Training rules, languages, model files, and development.
+- [Nix guide](docs/nix.md) — training as Nix build stages, private handling of recordings, and deleting data.
 - [Issue watcher guide](docs/watcher.md) — dedicated training Macs, multi-Mac claims, recovery, and cleanup after publication.
 - [What's New](WHATS_NEW.md) and [releases](https://github.com/TaterTotterson/microWakeWord-Trainer-AppleSilicon/releases).
 - [Home Assistant wake-word setup](https://github.com/TaterTotterson/Tater-Home-Assistant-Satellites/blob/main/docs/user-guide.md#configure-wake-words).

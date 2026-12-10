@@ -1,70 +1,176 @@
-# Training as Nix build stages
+# Train with Nix
 
-`flake.nix` offers the MicroWakeWord detector training as a chain of Nix
-derivations. Nix then answers the two questions the shell script answers with
-cache keys and flags:
+`flake.nix` offers the MicroWakeWord detector training as Nix build stages.
+It is a second way to train, for people who already use Nix.
+`train_microwakeword_macos.sh` and the app do not use it and are unchanged.
 
-- **What must be rebuilt?** A stage runs again only when one of its own inputs
-  changed. Adding a recording rebuilds that recording's feature set and the
-  training; the generated-speech features are reused.
-- **What can be left out?** A stage nobody asks for is not built. The wake-end
-  boundary model is only trained with `--with-boundary`.
+What you get compared with the shell script:
 
-`train_microwakeword_macos.sh` and the app are unchanged and do not use any of
-this.
+- **Only changed stages run.** Adding one recording rebuilds that recording's
+  features and the training. The generated-speech features, the largest
+  stage, are reused.
+- **Unrequested stages do not run.** The wake-end boundary model is trained
+  only with `--with-boundary`.
+- **Recordings stay private.** Nothing derived from your recordings is
+  written to `/nix/store`.
+- **Versions are pinned.** Every Python package has a fixed version.
 
-## Two stores
+Contents: [Requirements](#requirements) · [Set up](#set-up) ·
+[Train](#train) · [Confidential recordings](#confidential-recordings) ·
+[Delete](#delete) · [Stages](#stages) · [Limits](#limits)
 
-Recordings of real voices are confidential, and so is everything derived from
-them. Features count: speech reconstructed from a feature file is
-intelligible.
+## Requirements
 
-`/nix/store` is readable by every account on the machine, and on macOS its
-volume is not covered by FileVault. So the stages are split:
+- An Apple Silicon Mac.
+- Nix with flakes enabled and `sandbox = false`. That is the default on
+  macOS. Check with `nix config show sandbox`.
+- Inputs that the flake does not produce. A run of
+  `train_microwakeword_macos.sh` leaves all of them in its data folder:
+
+  | Input | Folder in the data folder |
+  |---|---|
+  | TTS positives | `generated_samples/` |
+  | Augmentation corpora | `mit_rirs/`, `audioset_16k/`, `fma_16k/`, `chime_16k/` |
+  | Negative feature sets | `negative_datasets/` |
+
+## Set up
+
+Create a flake that names the inputs and exposes the training program.
+Replace `/path/to/data` with the folder that holds the inputs.
+
+```nix
+{
+  inputs.mww-trainer.url = "github:yuidvg/microWakeWord-Trainer-AppleSilicon";
+
+  outputs = { self, mww-trainer }:
+    let
+      data = name: builtins.path { path = /path/to/data + "/${name}"; inherit name; };
+      training = mww-trainer.lib.mkTraining {
+        phrase = "hey tater";
+        generatedSamples = data "generated_samples";
+        mitRirs = data "mit_rirs";
+        audioset = data "audioset_16k";
+        fma = data "fma_16k";
+        chime = data "chime_16k";
+        negativeDatasets = data "negative_datasets";
+      };
+    in
+    {
+      apps.aarch64-darwin.train = {
+        type = "app";
+        program = "${training.train}/bin/mww-train";
+      };
+    };
+}
+```
+
+These inputs are copied into `/nix/store`, about 38 GB for a 50,000-sample
+corpus. Do not pass a folder of real recordings here; those go to
+`--personal` and `--negative` when you train.
+
+A flake reads paths outside itself only with `--impure`, so the commands
+below carry that flag.
+
+## Train
+
+```bash
+nix run --impure .#train -- --private-store ~/.local/share/mww-private --out ./models --personal ./personal_samples --negative ./negative_samples
+```
+
+| Argument | Meaning |
+|---|---|
+| `--private-store DIR` | Required. Where everything derived from your recordings is kept. Created with mode 700. Must be outside `/nix`. |
+| `--out DIR` | Required. Receives `<word>.tflite`, `<word>.esphome.json` and `<word>.wake-bundle.json`. |
+| `--personal DIR` | Optional. Recordings of the wake word. |
+| `--negative DIR` | Optional. Recordings that must not wake the device. |
+| `--with-boundary` | Also trains the wake-end boundary model and writes `<word>.boundary.tflite`. |
+| `--delete-private-store` | Deletes `--private-store` and exits. See [Delete](#delete). |
+
+Recordings are read in place. Only `*.wav` files directly inside the folder
+are used. Without `--personal` and `--negative` the model is trained on
+generated speech alone, and the private store then holds nothing
+confidential.
+
+Run the same command again after you add, change or remove a recording.
+What reruns:
+
+| You changed | Stages that run again |
+|---|---|
+| Nothing | None |
+| A file in `--personal` | Trim, personal features, detector, package |
+| A file in `--negative` | Reviewed-negative features, detector, package |
+| TTS positives or an augmentation corpus | Every feature set, detector, package |
+| Added `--with-boundary` | Boundary samples, boundary features, boundary model, package |
+
+## Confidential recordings
+
+Recordings of real voices are confidential, and so is everything computed
+from them. That includes the feature files: speech rebuilt from a feature
+file is intelligible.
+
+`/nix/store` is the wrong place for such data. Every account on the Mac can
+read it, and its volume is not covered by FileVault. So the stages are split
+between two stores:
 
 | Store | Holds |
 |---|---|
-| `/nix/store` | Python environment, generated-speech features, and the inputs you pass in (TTS positives, augmentation corpora, negative feature sets) |
-| A private store in your home directory | Your recordings, their trimmed copies, their features, checkpoints, the trained model, and the build logs of these stages |
+| `/nix/store` | Python environment, generated-speech features, and the inputs named in your flake |
+| `--private-store` | A copy of your recordings, their trimmed copies, their features, checkpoints, the trained model, and the build logs of these stages. The logs contain the file names of your recordings. |
 
-The private store is an ordinary Nix store at another location, created with
-mode 700. Deleting it is one command and leaves nothing behind in `/nix/store`:
+The private store is an ordinary Nix store at another location. Its stages
+run as your own user and take the tools built in `/nix/store` as paths.
 
-```bash
-mww-train --private-store ~/.local/share/mww-private --delete-private-store
-```
+To keep the recordings private you need to do three things:
 
-Stages in the private store cannot use binary caches. They take the tools
-built in `/nix/store` as path strings and run without a sandbox, as your own
-user. They therefore need a Nix with `sandbox = false`, which is the macOS
-default.
+1. Put `--private-store` on a FileVault volume, in a folder that is not
+   synced or backed up to a place you do not control. A folder in your home
+   directory on the internal disk qualifies when FileVault is on.
+2. Keep the folders you pass to `--personal` and `--negative` in such a
+   place as well. The training reads them where they are.
+3. Never name a folder of real recordings in the flake. Flake inputs go to
+   `/nix/store`.
 
-## Use
+What the split does not protect against:
 
-Build the training program for one wake word from another flake:
+- Programs running as your own user can read the private store, as they can
+  read the rest of your home directory.
+- The model files in `--out` are trained on your recordings. They hold
+  weights, not audio.
 
-```nix
-training = mww-trainer.lib.mkTraining {
-  phrase = "hey tater";
-  generatedSamples = ./generated_samples;   # TTS positives
-  mitRirs = ./mit_rirs;                     # augmentation corpora
-  audioset = ./audioset_16k;
-  fma = ./fma_16k;
-  chime = ./chime_16k;
-  negativeDatasets = ./negative_datasets;   # kahrendt/microwakeword feature sets
-};
-# training.train is the mww-train program.
-```
+## Delete
 
-Then train:
+**Everything derived from your recordings.** One command removes the private
+store: copies of the recordings, features, checkpoints and logs. Nothing of
+it exists in `/nix/store`.
 
 ```bash
-mww-train --private-store ~/.local/share/mww-private --out ./models --personal ./personal_samples --negative ./negative_samples
+nix run --impure .#train -- --private-store ~/.local/share/mww-private --delete-private-store
 ```
 
-`--out` receives `<word>.tflite`, `<word>.esphome.json` and
-`<word>.wake-bundle.json`. `--personal` and `--negative` are optional and are
-read in place; only `*.wav` files are taken.
+Deleting the folder by hand does the same. Store paths are read-only, so make
+them writable first:
+
+```bash
+chmod -R u+w ~/.local/share/mww-private && rm -rf ~/.local/share/mww-private
+```
+
+**One recording.** Remove the file from your recordings folder, delete the
+private store as above, and train again. Training again alone is not enough:
+it builds a model without that recording, but the copies made for earlier
+runs stay in the private store until you delete it. The generated-speech
+features are in `/nix/store` and are reused, so the cost is the features of
+your recordings plus one training.
+
+**Your originals and the model.** The command does not touch the folders you
+passed to `--personal` and `--negative`, or the files in `--out`. Delete them
+yourself.
+
+**The non-confidential data in `/nix/store`.** Remove the flake's `result`
+links if you made any, then run:
+
+```bash
+nix store gc
+```
 
 ## Stages
 
@@ -75,14 +181,19 @@ read in place; only `*.wav` files are taken.
 | Trimmed personal recordings | private | `--personal` |
 | Personal features | private | trimmed recordings, augmentation corpora |
 | Reviewed-negative features | private | `--negative`, augmentation corpora |
-| Detector (training, export, calibration) | private | every feature set above, negative feature sets |
+| Detector: training, export, calibration | private | every feature set above, negative feature sets |
 | Package | private | detector |
 | Boundary samples, features, model | private | only with `--with-boundary` |
 
-## Differences from the shell script
+The stage definitions are in `nix/training.nix` (for `/nix/store`) and
+`nix/private-stages.nix` (for the private store).
 
-- Every Python package is pinned. The script installs most of them unpinned
-  and pulls `micro-wake-word` from its `main` branch on each run.
-- TTS generation and dataset downloads are not stages; their results are
+## Limits
+
+- TTS generation and dataset downloads are not stages. Their results are
   inputs.
 - Generated near-miss negatives and hard-negative mining are not included.
+- The private stages need `sandbox = false`.
+- The package versions were resolved on 2026-12-09. The shell script
+  installs most packages unpinned and pulls `micro-wake-word` from its `main`
+  branch on each run, so the two can differ.
