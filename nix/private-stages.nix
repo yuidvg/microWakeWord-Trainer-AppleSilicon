@@ -97,15 +97,28 @@ let
   '';
   exportedModel = "tflite_stream_state_internal_quant/stream_state_internal_quant.tflite";
 
+  # Recordings arrive in any WAV encoding and sample rate. Feature extraction
+  # reads integer PCM only and assumes one format per folder, so every
+  # recording is first rewritten as 16 kHz mono PCM16.
+  #
   # trim_silence.py cuts trailing silence at a random offset, so its result is
   # kept as a stage: the same recordings always train from the same cut.
   personalSamples =
     if personalRaw == null then null
     else stage "personal-samples-trimmed" { inherit personalRaw; } ''
-      cp -R "$personalRaw" personal_samples
-      chmod -R u+w personal_samples
+      "$python/bin/python" "$scripts/scripts_macos/convert_recordings_to_pcm16.py" \
+        --input "$personalRaw" --output personal_samples
       "$python/bin/python" "$scripts/scripts_macos/trim_silence.py"
       mv personal_samples "$out"
+    '';
+
+  # Feature extraction leaves out clips of five seconds or more, so a longer
+  # recording is cut into pieces and all of it is trained on.
+  reviewedNegativeSamples =
+    if reviewedNegatives == null then null
+    else stage "reviewed-negative-samples-pcm16" { inherit reviewedNegatives; } ''
+      "$python/bin/python" "$scripts/scripts_macos/convert_recordings_to_pcm16.py" \
+        --input "$reviewedNegatives" --output "$out" --split-seconds 4
     '';
 
   featureSet = { name, featureSet, samplesLink, samples, outputDir }:
@@ -127,12 +140,12 @@ let
     };
 
   reviewedNegativeFeatures =
-    if reviewedNegatives == null then null
+    if reviewedNegativeSamples == null then null
     else featureSet {
       name = "reviewed-negative-features";
       featureSet = "reviewed_negative";
       samplesLink = "negative_samples";
-      samples = reviewedNegatives;
+      samples = reviewedNegativeSamples;
       outputDir = "reviewed_negative_features";
     };
 

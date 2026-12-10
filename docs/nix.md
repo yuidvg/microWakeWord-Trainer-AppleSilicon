@@ -87,7 +87,15 @@ nix run --impure .#train -- --private-store ~/.local/share/mww-private --out ./m
 | `--delete-private-store` | Deletes `--private-store` and exits. See [Delete](#delete). |
 
 Recordings are read in place. Only `*.wav` files directly inside the folder
-are used. Without `--personal` and `--negative` the model is trained on
+are used. Any WAV encoding, sample rate and channel count is accepted; the
+training works on 16 kHz mono 16-bit copies. Length is handled per folder:
+
+- `--negative`: a recording longer than 4 seconds is cut into 4-second pieces,
+  and every piece is used.
+- `--personal`: one file is one utterance of the wake word. A file of 5
+  seconds or more is not used, and the build log names it.
+
+Without `--personal` and `--negative` the model is trained on
 generated speech alone, and the private store then holds nothing
 confidential.
 
@@ -97,8 +105,8 @@ What reruns:
 | You changed | Stages that run again |
 |---|---|
 | Nothing | None |
-| A file in `--personal` | Trim, personal features, detector, package |
-| A file in `--negative` | Reviewed-negative features, detector, package |
+| A file in `--personal` | Convert and trim, personal features, detector, package |
+| A file in `--negative` | Convert, reviewed-negative features, detector, package |
 | TTS positives or an augmentation corpus | Every feature set, detector, package |
 | Added `--with-boundary` | Boundary samples, boundary features, boundary model, package |
 
@@ -115,7 +123,7 @@ between two stores:
 | Store | Holds |
 |---|---|
 | `/nix/store` | Python environment, generated-speech features, and the inputs named in your flake |
-| `--private-store` | A copy of your recordings, their trimmed copies, their features, checkpoints, the trained model, and the build logs of these stages. The logs contain the file names of your recordings. |
+| `--private-store` | A copy of your recordings, their converted and trimmed copies, their features, checkpoints, the trained model, and the build logs of these stages. The logs contain the file names of your recordings. |
 
 The private store is an ordinary Nix store at another location. Its stages
 run as your own user and take the tools built in `/nix/store` as paths.
@@ -178,9 +186,10 @@ nix store gc
 |---|---|---|
 | Python environment | `/nix/store` | `nix/python-requirements.lock`, three pinned Git revisions |
 | Generated-speech features | `/nix/store` | TTS positives, augmentation corpora, `make_features.py` |
-| Trimmed personal recordings | private | `--personal` |
+| Personal recordings as 16 kHz mono PCM16, trailing silence trimmed | private | `--personal` |
 | Personal features | private | trimmed recordings, augmentation corpora |
-| Reviewed-negative features | private | `--negative`, augmentation corpora |
+| Reviewed negatives as 16 kHz mono PCM16, long ones cut into pieces | private | `--negative` |
+| Reviewed-negative features | private | converted negatives, augmentation corpora |
 | Detector: training, export, calibration | private | every feature set above, negative feature sets |
 | Package | private | detector |
 | Boundary samples, features, model | private | only with `--with-boundary` |

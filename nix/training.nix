@@ -43,6 +43,7 @@ let
   privateStageScripts = scriptsFor "private-stage-scripts" [
     ../scripts_macos/make_features.py
     ../scripts_macos/training_progress.py
+    ../scripts_macos/convert_recordings_to_pcm16.py
     ../scripts_macos/trim_silence.py
     ../scripts_macos/write_training_yaml.py
     ../scripts_macos/calibrate_detector.py
