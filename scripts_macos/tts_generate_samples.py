@@ -441,7 +441,9 @@ class Generator(BalancedVoiceGeneration):
     def piper_python(self) -> Path:
         configured = os.environ.get("MWW_PIPER_PYTHON", "").strip()
         if configured:
-            return Path(configured).expanduser().resolve()
+            # A venv's bin/python is a symlink to the base interpreter; resolving it would
+            # leave the venv and lose its site-packages (numpy, torch, piper_phonemize).
+            return Path(configured).expanduser().absolute()
         return self.data_dir / ".venv" / "bin" / "python"
 
     def piper_available(self) -> bool:

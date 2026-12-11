@@ -507,6 +507,16 @@ class ModernTtsTests(unittest.TestCase):
             args.tts_mode = "hybrid"
             self.assertEqual(instance.engines()[-1], "piper")
 
+            # MWW_PIPER_PYTHON points into a venv whose python is a symlink to the base
+            # interpreter. The worker must be started through the venv path, not its target.
+            base_python = data_dir / "base-python"
+            base_python.touch()
+            venv_python = data_dir / "piper-venv" / "bin" / "python"
+            venv_python.parent.mkdir(parents=True)
+            venv_python.symlink_to(base_python)
+            with patch.dict(os.environ, {"MWW_PIPER_PYTHON": str(venv_python)}):
+                self.assertEqual(instance.piper_python(), venv_python)
+
     def test_voice_descriptions_are_distinct_for_default_bank(self) -> None:
         descriptions = generator_module.qwen_descriptions("English", 128)
         self.assertEqual(len(descriptions), 128)
