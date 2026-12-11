@@ -7,7 +7,10 @@ large model environments have been installed.
 
 from __future__ import annotations
 
-from typing import Iterable
+import json
+import re
+from pathlib import Path
+from typing import Iterable, Mapping
 
 
 # Legacy inputs migrate to the lightweight replacement.
@@ -21,6 +24,7 @@ TTS_MODES = (TTS_MODE_PIPER_POCKET, TTS_MODE_HYBRID, TTS_MODE_PIPER)
 # is not.
 DEFAULT_TTS_MODE = TTS_MODE_HYBRID
 ACTIVE_TTS_POLICY = "qwen-pocket-v1"
+MAX_REJECT_PHRASES = 3
 
 # English is one TTS language, while these values control the accent mix used
 # by providers that can follow a style instruction or clone a reference. The
@@ -305,3 +309,47 @@ def distribute_samples(total: int, engines: Iterable[str]) -> dict[str, int]:
         engine: quotient + (1 if index < remainder else 0)
         for index, engine in enumerate(ordered)
     }
+
+
+def normalize_reject_phrases(
+    value: object, *, target_phrase: str = "", limit: int = MAX_REJECT_PHRASES,
+) -> list[str]:
+    """Keep the first distinct near-misses in the order supplied by the user."""
+    if isinstance(value, str):
+        values = re.split(r"[\r\n,]+", value)
+    elif isinstance(value, (list, tuple)):
+        values = value
+    else:
+        return []
+    phrases: list[str] = []
+    seen = {" ".join(target_phrase.casefold().split())}
+    for item in values:
+        phrase = " ".join(str(item or "").split())[:120].rstrip()
+        key = phrase.casefold()
+        if key and key not in seen:
+            seen.add(key)
+            phrases.append(phrase)
+            if len(phrases) >= limit:
+                break
+    return phrases
+
+
+def watcher_reject_phrases(data_dir: Path, phrase: str, environ: Mapping[str, str]) -> list[str]:
+    """Reuse the legacy watcher's MicroWakeWord rejects for its companion models."""
+    if environ.get("MWW_AUTO_REJECT_PHRASES") != "1":
+        return []
+    for work in (data_dir, data_dir / "work"):
+        path = work / "generated_negative_samples" / ".generation_manifest.json"
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("signature"), dict):
+            continue
+        signature = manifest["signature"]
+        target = signature.get("target_phrase")
+        phrases = signature.get("phrases")
+        if (isinstance(target, str) and " ".join(target.casefold().split()) == " ".join(phrase.casefold().split())
+                and isinstance(phrases, list)):
+            return normalize_reject_phrases(phrases, target_phrase=phrase)
+    return []

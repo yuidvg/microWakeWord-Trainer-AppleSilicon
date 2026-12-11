@@ -16,17 +16,8 @@
 # Wake Word Trainer for Apple Silicon
 
 Train custom **MicroWakeWord**, **openWakeWord**, and **NanoWakeWord CNN/GRU**
-models on your Apple Silicon Mac, with a per-word **wake-boundary model**
-for compatible satellites. Use the guided UI to add recordings, train, compare
-versions, and copy the JSON links for your devices.
-
-## Release 48.6
-
-Piper, Pocket, and Qwen now recover from a failed generation worker without regenerating completed clips. Retries verify saved audio, retry missing or damaged clips, and keep a smaller inference batch after a failure. See [what changed](WHATS_NEW.md) for all updates and fixes.
-
-For personal wake-word training, choose **Piper + Pocket · lightweight cloning** for reference cloning without Qwen, **Qwen + Pocket + Piper** for all three providers, or **Piper only** for the legacy route. Both cloning modes preserve the balanced English child/teen/adult voice mix.
-
-See [TTS worker recovery](docs/tts-recovery.md) for retry behavior and limits. Existing completed sample caches remain valid. V10 community training continues to use the fixed Qwen + Pocket + Piper setup.
+models on your Apple Silicon Mac. Use the guided UI to add recordings, train,
+compare versions, and copy the JSON links for your devices.
 
 ## Use your models with Tater or Home Assistant
 
@@ -76,7 +67,6 @@ Select one or more models during guided setup:
 | **MicroWakeWord (MWW)** | ESP32-S3 satellites, ESPHome, or a shared model for a mixed-device setup. |
 | **openWakeWord (OWW)** | An ONNX detector for compatible Echo and ThirdReality satellites. |
 | **NanoWakeWord (NWW)** | A choice of CNN, GRU, or both architectures for compatible Echo and ThirdReality satellites. |
-| **Wake boundary** | A companion model that locates the end of the wake phrase; trained with a full MWW run. |
 
 On capable satellites, **MWW + OWW** and **MWW + NWW** require both detectors
 to agree before opening a voice session. Train the matching models for the
@@ -84,6 +74,19 @@ policy you want. Include MWW when the same bundle will serve ESP32 satellites;
 those devices use its MWW model. See the bridge's
 [wake-word guide](https://github.com/TaterTotterson/Tater-Home-Assistant-Satellites/blob/main/docs/user-guide.md#configure-wake-words)
 for model selection and fallback behavior.
+
+### Automatically trained with MWW
+
+A full **MicroWakeWord (MWW)** training run automatically trains:
+
+- **Wake-boundary model:** finds where the wake phrase ends to preserve commands
+  spoken immediately after it.
+- **On-device wake verifier (English):** checks detected wakes to help reject
+  noise and similar-sounding phrases.
+
+Both are included in **Tater bundle JSON** for compatible satellites. Once your
+satellite reports its on-device verifier is active, you can disable **offloaded
+STT wake checks** in Tater or the Home Assistant bridge.
 
 ## Train your first word
 
@@ -207,7 +210,10 @@ The Tater name and logo are governed by the [Tater Trademark Policy](TRADEMARKS.
 
 ## Community training worker
 
-Open **More → Community training** to connect GitHub and help train requested
-wake words. Includes progress, contribution history, pause/stop controls, and
-cleanup of isolated community jobs while keeping shared downloads and personal
-wake words. See [Community training](docs/community-training.md).
+Community training requires **collaborator write access** to
+[Tater Wake Words](https://github.com/TaterTotterson/Tater-Wake-Words). To contribute
+training time, [open an issue to request access](https://github.com/TaterTotterson/Tater-Wake-Words/issues/new).
+
+Once you have access, open **More → Community training** to connect GitHub and
+help train requested wake words. See [Community training](docs/community-training.md)
+for setup and worker controls.

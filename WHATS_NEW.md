@@ -1,5 +1,3 @@
-- Fix **Piper, Pocket, and Qwen** restarting completed TTS work after a generation-worker failure. A fresh-process retry reuses intact clips for the same text, voice, reference audio, seed, and model settings, generating only missing, damaged, or changed clips.
-- Write audio atomically and verify complete WAV frames and checksums before reuse. Progress logs report completed clips reused and the number still remaining.
-- Retry Piper and Qwen with **batch size 1**, keeping that smaller inference batch for later passes of the same engine in the current generation run. Pocket retries in a fresh worker; retries are bounded and cancellation does not restart a worker.
-- Preserve Piper's planned speaker, voice, speed, and noise variation when retrying a subset. Keep the existing speech checks, age quotas, and refill handling.
-- Keep matching, fully generated sample caches valid after this update. Recovery applies to worker failures within a run; restarting the entire trainer still rebuilds an unfinished corpus.
+- **A new homepage for each wake word.** The live bundle, its version, and the Tater and ESPHome links are at the top. Wake-model and on-device verifier results are shown together.
+- **Browse earlier training runs.** Use the version dropdown or the Versions tab to see a saved run’s results and copy its version-specific JSON links.
+- **Make a saved version live.** Choose an eligible version and confirm. The existing live URLs serve that version, so you can switch back to a model you prefer without changing the URL.

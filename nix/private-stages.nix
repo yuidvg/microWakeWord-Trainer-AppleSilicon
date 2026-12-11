@@ -185,7 +185,7 @@ let
       --output "$calibration" \
       --include-near-misses --reuse-matching \
       --target-faph 0.25 --recall-margin 0.005 \
-      --window-sizes 5,6,7 --cutoff-min 0.95 --cutoff-max 1.00; then
+      --window-sizes 3,4,5,6,7 --cutoff-min 0.95 --cutoff-max 1.00; then
       echo "Detector calibration failed; packaging will use default detector settings."
       rm -f "$calibration"
     fi

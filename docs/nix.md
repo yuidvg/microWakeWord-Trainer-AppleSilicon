@@ -201,7 +201,8 @@ The stage definitions are in `nix/training.nix` (for `/nix/store`) and
 
 - TTS generation and dataset downloads are not stages. Their results are
   inputs.
-- Generated near-miss negatives and hard-negative mining are not included.
+- Generated near-miss negatives, hard-negative mining and the on-device
+  verifier are not included.
 - The private stages need `sandbox = false`.
 - The package versions were resolved on 2026-12-09. The shell script
   installs most packages unpinned and pulls `micro-wake-word` from its `main`

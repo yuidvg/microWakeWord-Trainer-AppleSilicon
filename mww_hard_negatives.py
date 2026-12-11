@@ -10,6 +10,7 @@ import argparse
 from difflib import SequenceMatcher
 import hashlib
 import importlib
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -76,16 +77,21 @@ def possibly_wake(transcript: str, phrase: str) -> bool:
 
 
 def inventory(directories: list[Path]) -> list[dict]:
-    rows = {}
+    sources_per_directory = []
+    seen = set()
     for directory in directories:
-        if not directory.is_dir():
-            continue
+        sources = []
         for path in directory.rglob("*.wav"):
             resolved = path.resolve()
+            if resolved in seen or not resolved.is_file():
+                continue
+            seen.add(resolved)
             stat = resolved.stat()
-            rows[str(resolved)] = {"path": str(resolved), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
-    # A stable shuffle interleaves datasets rather than scanning only one first.
-    return sorted(rows.values(), key=lambda row: hashlib.sha256(row["path"].encode()).hexdigest())
+            sources.append({"path": str(resolved), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+        sources.sort(key=lambda row: hashlib.sha256(row["path"].encode()).hexdigest())
+        sources_per_directory.append(sources)
+    # Give each corpus a turn even when one contains far more clips.
+    return [row for group in zip_longest(*sources_per_directory) for row in group if row is not None]
 
 
 def cache_identity(args, sources: list[dict]) -> str:
@@ -212,14 +218,23 @@ def verify(args) -> None:
     from faster_whisper import WhisperModel
     device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
     model = WhisperModel("small.en" if args.language == "en" else "small", device=device,
-                         compute_type="float16" if device == "cuda" else "int8", download_root=str(args.download_root))
+                         compute_type="float16" if device == "cuda" else "int8", download_root=str(args.download_root),
+                         local_files_only=args.local_files_only)
     results = []
     for row in map(json.loads, args.input_jsonl.read_text().splitlines()):
-        segments, _ = model.transcribe(row["path"], language=args.language, beam_size=1, condition_on_previous_text=False)
+        anchor = row.get("anchor_seconds")
+        segments, _ = model.transcribe(row["path"], language=args.language, beam_size=1,
+                                       condition_on_previous_text=False, word_timestamps=anchor is not None)
         segments = list(segments)
         text = " ".join(segment.text.strip() for segment in segments).strip()
         confident = bool(segments) and all(segment.avg_logprob >= -1.0 and segment.no_speech_prob < .5 for segment in segments)
-        accepted = bool(normalized(text)) and confident and not possibly_wake(text, args.phrase)
+        speech_near_trigger = True
+        if anchor is not None:
+            nearby = [word for segment in segments for word in (segment.words or [])
+                      if word.end >= max(0, anchor - 1.52) and word.start <= anchor + .10
+                      and word.probability >= .60 and normalized(word.word)]
+            speech_near_trigger = len(nearby) >= min(2, len(normalized(args.phrase).split()))
+        accepted = bool(normalized(text)) and confident and speech_near_trigger and not possibly_wake(text, args.phrase)
         results.append({"id": row["id"], "accepted": accepted, "transcript": text,
                         "reason": "confirmed_nonwake_speech" if accepted else "wake_phrase_or_uncertain_speech"})
     args.output_jsonl.write_text("".join(json.dumps(row) + "\n" for row in results))
@@ -418,7 +433,8 @@ def parser():
     result.add_argument("--source-dir", type=Path, action="append", default=[])
     result.add_argument("--qa-python", type=Path)
     result.add_argument("--download-root", type=Path)
-    result.add_argument("--max-hours", type=float, default=float(os.environ.get("MWW_MINING_MAX_HOURS", "2")))
+    result.add_argument("--local-files-only", action="store_true")
+    result.add_argument("--max-hours", type=float, default=float(os.environ.get("MWW_MINING_MAX_HOURS", "6")))
     result.add_argument("--max-scan-seconds", type=float, default=float(os.environ.get("MWW_MINING_MAX_SCAN_SECONDS", "600")))
     result.add_argument("--max-clips", type=int, default=128)
     result.add_argument("--max-candidates", type=int, default=256)

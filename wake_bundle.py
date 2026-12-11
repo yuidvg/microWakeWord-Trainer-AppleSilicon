@@ -161,6 +161,12 @@ def _sanitized_existing_bundle(existing: Mapping[str, Any]) -> dict[str, Any]:
             "default_architecture": str(nano.get("default_architecture") or ""),
             "variants": clean_variants,
         }
+    verifier = source.get("wake_verifier")
+    if isinstance(verifier, Mapping):
+        bundle["wake_verifier"] = _public_fields(verifier, (
+            "type", "version", "model", "model_sha256", "model_size_bytes",
+            "detector_sha256", "acoustic_sha256", "recommended_mode",
+        ))
     boundary = source.get("wake_boundary")
     if isinstance(boundary, Mapping):
         bundle["wake_boundary"] = _public_fields(boundary, BOUNDARY_PUBLIC_KEYS)
@@ -216,7 +222,11 @@ def prune_unreferenced_companion_artifacts(
     boundary = bundle.get("wake_boundary")
     if isinstance(boundary, Mapping):
         referenced.add(Path(str(boundary.get("model") or "")).name)
+    verifier = bundle.get("wake_verifier")
+    if isinstance(verifier, Mapping):
+        referenced.add(Path(str(verifier.get("model") or "")).name)
     candidates = {
+        f"{safe_word}.verifier.json",
         f"{safe_word}.oww.json",
         f"{safe_word}.nww.cnn.json",
         f"{safe_word}.nww.dnn.json",
@@ -229,6 +239,25 @@ def prune_unreferenced_companion_artifacts(
             (root / name).unlink()
         except FileNotFoundError:
             pass
+
+
+def verifier_matches_detector(profile: Mapping[str, Any], detector: Mapping[str, Any]) -> bool:
+    """Check the weights and, when recorded, the detector's trigger settings."""
+    if not detector.get("model_sha256") or profile.get("detector_sha256") != detector["model_sha256"]:
+        return False
+    policy = profile.get("detector_policy")
+    if not isinstance(policy, Mapping):
+        return True
+    native = detector.get("tater_native")
+    native = native if isinstance(native, Mapping) else {}
+    micro = detector.get("micro")
+    micro = micro if isinstance(micro, Mapping) else {}
+    threshold = native.get("wake_threshold", micro.get("probability_cutoff"))
+    window = native.get("wake_sliding_window", micro.get("sliding_window_size"))
+    return (
+        (threshold is None or policy.get("threshold", threshold) == threshold)
+        and (window is None or policy.get("sliding_window", window) == window)
+    )
 
 
 def publish_micro_wake_word(
@@ -248,9 +277,51 @@ def publish_micro_wake_word(
     section["model_size_bytes"] = model.stat().st_size
     bundle = _base_bundle(load_bundle(trained_dir, safe_word), safe_word, phrase)
     bundle["micro_wake_word"] = section
+    verifier = bundle.get("wake_verifier")
+    if isinstance(verifier, Mapping):
+        previous_profile = read_json(Path(trained_dir) / f"{safe_word}.verifier.json")
+        if not verifier_matches_detector(previous_profile, section):
+            bundle.pop("wake_verifier")
     path = _atomic_write(bundle_path(trained_dir, safe_word), bundle)
     prune_unreferenced_companion_artifacts(trained_dir, safe_word, bundle)
     return path
+
+
+
+def publish_wake_verifier(*, trained_dir: Path, safe_word: str, model_path: Path) -> Path:
+    """Attach a verifier only to the exact detector it was trained against."""
+    model = Path(model_path).resolve()
+    if (model.name != f"{safe_word}.verifier.json"
+            or not model.is_file() or not 0 < model.stat().st_size <= 32 * 1024):
+        raise ValueError("Expected a small local verifier profile for this wake word")
+    bundle = load_bundle(trained_dir, safe_word)
+    detector = bundle.get("micro_wake_word")
+    profile = read_json(model)
+    def normalize_phrase(value: Any) -> str:
+        return " ".join(str(value or "").replace("_", " ").casefold().split())
+
+    acoustic_hash = profile.get("acoustic_sha256")
+    if (not isinstance(detector, Mapping) or not detector.get("model_sha256")
+            or not verifier_matches_detector(profile, detector)
+            or normalize_phrase(profile.get("wake_word")) != normalize_phrase(bundle.get("wake_word"))
+            or profile.get("type") != "phone_path_verifier" or profile.get("version") != 1
+            or profile.get("recommended_mode") not in {"enforce", "observe"}
+            or not isinstance(acoustic_hash, str) or len(acoustic_hash) != 64
+            or any(char not in "0123456789abcdef" for char in acoustic_hash)):
+        raise ValueError("The verifier does not match the published wake detector")
+    destination = Path(trained_dir).resolve() / model.name
+    if model != destination:
+        _atomic_write(destination, profile)
+    bundle = _base_bundle(bundle, safe_word, str(bundle["wake_word"]))
+    bundle["wake_verifier"] = {
+        "type": profile["type"], "version": profile["version"],
+        "model": model.name, "model_sha256": sha256_file(destination),
+        "model_size_bytes": destination.stat().st_size,
+        "detector_sha256": profile["detector_sha256"],
+        "acoustic_sha256": profile["acoustic_sha256"],
+        "recommended_mode": profile["recommended_mode"],
+    }
+    return _atomic_write(bundle_path(trained_dir, safe_word), bundle)
 
 
 def publish_wake_boundary(

@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from tts_config import normalize_reject_phrases, watcher_reject_phrases
 from wake_bundle import publish_nano_wake_word
 from shared_feature_bank import (
     FEATURE_BANK_FILENAME,
@@ -181,7 +182,11 @@ def prepare_nanowakeword_stage(
         "--negative-dir",
         str(Path(negative_dir).resolve()),
     ]
-    for value in generated_negative_phrases:
+    reject_phrases = normalize_reject_phrases(
+        generated_negative_phrases or watcher_reject_phrases(Path(data_dir), phrase, env),
+        target_phrase=phrase,
+    )
+    for value in reject_phrases:
         if str(value).strip():
             cmd.extend(["--custom-negative-phrase", str(value).strip()])
     for directory in background_dirs:
