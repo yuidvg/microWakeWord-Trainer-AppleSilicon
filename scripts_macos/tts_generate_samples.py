@@ -438,11 +438,17 @@ class Generator(BalancedVoiceGeneration):
             return [model] if model.is_file() else []
         return sorted((root / "voices").glob(f"{self.args.language}_*.onnx"))
 
+    def piper_python(self) -> Path:
+        configured = os.environ.get("MWW_PIPER_PYTHON", "").strip()
+        if configured:
+            return Path(configured).expanduser().resolve()
+        return self.data_dir / ".venv" / "bin" / "python"
+
     def piper_available(self) -> bool:
         return bool(
             self.piper_models()
             and (self.piper_root / "generate_samples.py").is_file()
-            and (self.data_dir / ".venv" / "bin" / "python").is_file()
+            and self.piper_python().is_file()
         )
 
     def engines(self) -> list[str]:
@@ -529,7 +535,7 @@ class Generator(BalancedVoiceGeneration):
 
     def ensure_environment(self, engine: str) -> Path:
         if engine == ENGINE_PIPER:
-            return self.data_dir / ".venv" / "bin" / "python"
+            return self.piper_python()
         run(
             [
                 str(ROOT_DIR / "scripts_macos" / "setup_modern_tts_envs"),
@@ -1310,7 +1316,7 @@ class Generator(BalancedVoiceGeneration):
 
         if engine == ENGINE_PIPER:
             command = [
-                str(self.data_dir / ".venv" / "bin" / "python"),
+                str(self.piper_python()),
                 str(ROOT_DIR / "scripts_macos" / "tts_piper_worker.py"),
                 self.spoken_phrase,
                 "--generator", str(self.piper_root / "generate_samples.py"),

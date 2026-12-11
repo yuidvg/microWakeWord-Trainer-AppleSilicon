@@ -12,6 +12,7 @@ import re
 import shutil
 import sys
 import unicodedata
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +57,21 @@ def safe_slug(wake_word: str) -> str:
         return slug
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:8]
     return f"wakeword_{digest}"
+
+
+def normalize_languages(language: str | Sequence[str]) -> list[str]:
+    if isinstance(language, str):
+        raw_items: list[str] = language.split(",")
+    else:
+        raw_items = [str(item) for item in language]
+    languages = list(
+        dict.fromkeys(
+            normalized
+            for item in raw_items
+            if (normalized := item.strip().lower())
+        )
+    )
+    return languages or ["en"]
 
 
 def esphome_manifest(metadata: dict[str, Any]) -> dict[str, Any]:
@@ -108,7 +124,7 @@ def read_boundary_threshold(path: Path) -> tuple[float, dict[str, Any]]:
 
 def package_model(
     wake_word: str,
-    language: str,
+    language: str | Sequence[str],
     calibration_path: Path = DEFAULT_CALIBRATION_PATH,
     output_dir: Path = Path("."),
     *,
@@ -176,7 +192,7 @@ def package_model(
             "microWakeWord-Trainer-AppleSilicon"
         ),
         "model": model_path.name,
-        "trained_languages": [language],
+        "trained_languages": normalize_languages(language),
         "version": 2,
         "model_format": "tflite_stream_state_internal_quant",
         "quantization": "int8",

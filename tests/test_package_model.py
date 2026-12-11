@@ -191,6 +191,30 @@ class PackageModelTests(unittest.TestCase):
             self.assertEqual(payload["wake_word"], "こんにちは タター")
             self.assertEqual(payload["trained_languages"], ["ja"])
 
+    def test_comma_separated_languages_and_artifact_slug(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_model = root / "source.tflite"
+            source_model.write_bytes(b"model")
+
+            model_path, bundle_path, esphome_path = package_model.package_model(
+                "hi kevin",
+                "en, ja",
+                root / "missing-calibration.json",
+                root / "output",
+                name_by_wake_word=True,
+                artifact_slug="hi_kevin",
+                source_model=source_model,
+                source_boundary_model=None,
+            )
+
+            self.assertEqual(model_path.name, "hi_kevin.tflite")
+            self.assertEqual(esphome_path.name, "hi_kevin.esphome.json")
+            esphome_payload = json.loads(esphome_path.read_text(encoding="utf-8"))
+            self.assertEqual(esphome_payload["trained_languages"], ["en", "ja"])
+            bundle_payload = json.loads(bundle_path.read_text(encoding="utf-8"))["micro_wake_word"]
+            self.assertEqual(bundle_payload["trained_languages"], ["en", "ja"])
+
 
 if __name__ == "__main__":
     unittest.main()

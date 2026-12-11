@@ -24,8 +24,9 @@ Contents: [Requirements](#requirements) · [Set up](#set-up) ·
 - An Apple Silicon Mac.
 - Nix with flakes enabled and `sandbox = false`. That is the default on
   macOS. Check with `nix config show sandbox`.
-- Inputs that the flake does not produce. A run of
-  `train_microwakeword_macos.sh` leaves all of them in its data folder:
+- Inputs that the flake does not produce. Run `nix run .#tts -- ...`
+  (or `train_microwakeword_macos.sh`) to generate TTS positives (`generated_samples/`),
+  and supply `mit_rirs/`, `audioset_16k/`, `fma_16k/`, `chime_16k/`, and `negative_datasets/`:
 
   | Input | Folder in the data folder |
   |---|---|
@@ -47,7 +48,10 @@ Replace `/path/to/data` with the folder that holds the inputs.
       data = name: builtins.path { path = /path/to/data + "/${name}"; inherit name; };
       training = mww-trainer.lib.mkTraining {
         phrase = "hey tater";
-        generatedSamples = data "generated_samples";
+        languages = [ "en" ];           # or language = "en"
+        artifactSlug = "hey_tater";     # optional filename stem
+        targetFaph = 0.25;              # calibration FAPH limit
+        generatedSamples = [ (data "generated_samples") ]; # path or non-empty list
         mitRirs = data "mit_rirs";
         audioset = data "audioset_16k";
         fma = data "fma_16k";
@@ -199,8 +203,8 @@ The stage definitions are in `nix/training.nix` (for `/nix/store`) and
 
 ## Limits
 
-- TTS generation and dataset downloads are not stages. Their results are
-  inputs.
+- Augmentation dataset downloads are not stages. Their results are
+  inputs. Use `nix run .#tts -- "<phrase>" --language <code> --samples <n> --data-dir <dir> --output-dir <dir>/<out>` to generate synthetic positives via Nix without Homebrew.
 - Generated near-miss negatives, hard-negative mining and the on-device
   verifier are not included.
 - The private stages need `sandbox = false`.

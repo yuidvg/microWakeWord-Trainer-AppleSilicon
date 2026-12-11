@@ -29,10 +29,12 @@
 , negativeDatasets
 , phrase
 , language ? "en"
+, artifactSlug ? ""
 , personalDir ? ""  # absolute path outside any store, or "" for none
 , negativeDir ? ""  # absolute path outside any store, or "" for none
 , trainingSteps ? ""  # "" keeps the step count of write_training_yaml.py
 , boundaryTrainingSteps ? "20000"
+, targetFaph ? "0.25"
 }:
 let
   wavFiles = name: dir:
@@ -65,13 +67,12 @@ let
     '' ];
   } // env);
 
-  augmentation = { inherit mitRirs audioset fma chime generatedSamples; };
+  augmentation = { inherit mitRirs audioset fma chime; };
   linkAugmentation = ''
     ln -s "$mitRirs" mit_rirs
     ln -s "$audioset" audioset_16k
     ln -s "$fma" fma_16k
     ln -s "$chime" chime_16k
-    ln -s "$generatedSamples" generated_samples
   '';
 
   # The arguments train_microwakeword_macos.sh passes for both models.
@@ -152,7 +153,21 @@ let
   # write_training_yaml.py adds every feature directory that exists, so a
   # stage links exactly the sets it was given.
   linkDetectorFeatures = ''
-    ln -s "$generatedFeatures" generated_augmented_features
+    set -f
+    old_ifs=$IFS
+    IFS=:
+    set -- $generatedFeatures
+    IFS=$old_ifs
+    set +f
+    if [ "$#" -eq 1 ]; then
+      ln -s "$1" generated_augmented_features
+    else
+      i=0
+      for gf in "$@"; do
+        ln -s "$gf" "$(printf 'generated_augmented_features_%02d' "$i")"
+        i=$((i + 1))
+      done
+    fi
     ln -s "$negativeDatasets" negative_datasets
     if [ -n "$personalFeatures" ]; then ln -s "$personalFeatures" personal_augmented_features; fi
     if [ -n "$reviewedNegativeFeatures" ]; then ln -s "$reviewedNegativeFeatures" reviewed_negative_features; fi
@@ -165,7 +180,7 @@ let
 
   # $out/wakeword is the train_dir of microwakeword: exported model,
   # calibration, weights and checkpoints.
-  detector = stage "detector" (detectorFeatures // { inherit trainingSteps; }) ''
+  detector = stage "detector" (detectorFeatures // { inherit trainingSteps targetFaph; }) ''
     ${linkDetectorFeatures}
     "$python/bin/python" "$scripts/scripts_macos/write_training_yaml.py"
     if [ -n "$trainingSteps" ]; then
@@ -184,7 +199,7 @@ let
       --model "$model" \
       --output "$calibration" \
       --include-near-misses --reuse-matching \
-      --target-faph 0.25 --recall-margin 0.005 \
+      --target-faph "$targetFaph" --recall-margin 0.005 \
       --window-sizes 3,4,5,6,7 --cutoff-min 0.95 --cutoff-max 1.00; then
       echo "Detector calibration failed; packaging will use default detector settings."
       rm -f "$calibration"
@@ -198,11 +213,26 @@ let
   # or one of these attributes is requested.
   boundarySamples = stage "boundary-negative-samples"
     { inherit generatedSamples; personalSamples = orEmpty personalSamples; } ''
-    ln -s "$generatedSamples" generated_samples
-    if [ -n "$personalSamples" ]; then ln -s "$personalSamples" personal_samples; fi
+    set -f
+    old_ifs=$IFS
+    IFS=:
+    set -- $generatedSamples
+    IFS=$old_ifs
+    set +f
+    i=0
+    pos_args=""
+    for gs in "$@"; do
+      dir="$(printf 'generated_samples_%02d' "$i")"
+      ln -s "$gs" "$dir"
+      pos_args="$pos_args --positive-dir $dir"
+      i=$((i + 1))
+    done
+    if [ -n "$personalSamples" ]; then
+      ln -s "$personalSamples" personal_samples
+      pos_args="$pos_args --positive-dir personal_samples"
+    fi
     "$python/bin/python" "$scripts/scripts_macos/prepare_wake_boundary_data.py" \
-      --positive-dir generated_samples \
-      --positive-dir personal_samples \
+      $pos_args \
       --output-dir boundary_negative_samples \
       --variants 2
     mv boundary_negative_samples "$out"
@@ -247,7 +277,7 @@ let
   '';
 
   packageWith = name: boundary: stage name
-    { inherit detector phrase language; boundaryModel = orEmpty boundary; } ''
+    { inherit detector phrase language artifactSlug; boundaryModel = orEmpty boundary; } ''
     mkdir trained_models
     ln -s "$detector/wakeword" trained_models/wakeword
     if [ -n "$boundaryModel" ]; then
@@ -256,12 +286,22 @@ let
     else
       boundary_arguments="--skip-boundary"
     fi
-    "$python/bin/python" "$scripts/scripts_macos/package_model.py" \
-      "$phrase" "$language" \
-      "trained_models/wakeword/tflite_stream_state_internal_quant/detection_calibration.json" \
-      --output-dir "$out" \
-      $boundary_arguments \
-      --name-by-wake-word
+    if [ -n "$artifactSlug" ]; then
+      "$python/bin/python" "$scripts/scripts_macos/package_model.py" \
+        "$phrase" "$language" \
+        "trained_models/wakeword/tflite_stream_state_internal_quant/detection_calibration.json" \
+        --output-dir "$out" \
+        --artifact-slug "$artifactSlug" \
+        $boundary_arguments \
+        --name-by-wake-word
+    else
+      "$python/bin/python" "$scripts/scripts_macos/package_model.py" \
+        "$phrase" "$language" \
+        "trained_models/wakeword/tflite_stream_state_internal_quant/detection_calibration.json" \
+        --output-dir "$out" \
+        $boundary_arguments \
+        --name-by-wake-word
+    fi
   '';
 in
 {

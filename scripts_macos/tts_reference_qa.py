@@ -385,7 +385,10 @@ def main() -> int:
             download_root=str(args.download_root),
         )
 
-    results = check_entries(entries, lambda: load_silero_vad(onnx=True), whisper_model,
+    import importlib.util
+
+    use_onnx = importlib.util.find_spec("onnxruntime") is not None
+    results = check_entries(entries, lambda: load_silero_vad(onnx=use_onnx), whisper_model,
                             args, language, semantic_checked, workers)
 
     args.output_jsonl.parent.mkdir(parents=True, exist_ok=True)

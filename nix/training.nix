@@ -10,8 +10,10 @@
 { pkgs
 , phrase
 , language ? "en"
+, languages ? null
+, artifactSlug ? ""
   # Directory of TTS positives (*.wav, and .sample_metadata.jsonl when the
-  # corpus has speaker metadata).
+  # corpus has speaker metadata), or a non-empty list of such directories.
 , generatedSamples
   # Augmentation corpora, each a directory of 16 kHz WAV files.
 , mitRirs
@@ -24,10 +26,21 @@
   # null keeps the step count of scripts_macos/write_training_yaml.py.
 , trainingSteps ? null
 , boundaryTrainingSteps ? 20000
+, targetFaph ? 0.25
 }:
 let
   inherit (pkgs) lib;
   python = import ./python-env.nix { inherit pkgs; };
+
+  languageArg =
+    if languages == null then language
+    else lib.concatStringsSep "," languages;
+
+  generatedSampleList =
+    if builtins.isList generatedSamples then
+      if generatedSamples == [ ] then throw "mkTraining: generatedSamples must not be empty"
+      else generatedSamples
+    else [ generatedSamples ];
 
   # Each stage sees only the scripts it runs, so editing one script rebuilds
   # only the stages that use it.
@@ -54,7 +67,7 @@ let
     ../wake_bundle.py
   ];
 
-  generatedFeatures = pkgs.runCommand "generated-features"
+  generatedFeaturesFor = samples: pkgs.runCommand "generated-features"
     {
       # 50,000 clips produce tens of gigabytes; never try a remote builder
       # or a binary cache for them.
@@ -66,17 +79,23 @@ let
     ln -s ${audioset} audioset_16k
     ln -s ${fma} fma_16k
     ln -s ${chime} chime_16k
-    ln -s ${generatedSamples} generated_samples
+    ln -s ${samples} generated_samples
     ${python}/bin/python ${featureScripts}/scripts_macos/make_features.py --feature-set generated
     mv generated_augmented_features $out
   '';
 
+  generatedFeaturesList = map generatedFeaturesFor generatedSampleList;
+  generatedFeatures =
+    if builtins.isList generatedSamples then generatedFeaturesList
+    else builtins.head generatedFeaturesList;
+
   privateStageArguments = {
-    inherit phrase language;
+    inherit phrase artifactSlug;
+    language = languageArg;
     python = "${python}";
     scripts = "${privateStageScripts}";
-    generatedSamples = "${generatedSamples}";
-    generatedFeatures = "${generatedFeatures}";
+    generatedSamples = lib.concatStringsSep ":" (map toString generatedSampleList);
+    generatedFeatures = lib.concatStringsSep ":" (map toString generatedFeaturesList);
     mitRirs = "${mitRirs}";
     audioset = "${audioset}";
     fma = "${fma}";
@@ -84,6 +103,7 @@ let
     negativeDatasets = "${negativeDatasets}";
     trainingSteps = if trainingSteps == null then "" else toString trainingSteps;
     boundaryTrainingSteps = toString boundaryTrainingSteps;
+    targetFaph = toString targetFaph;
   };
 
   train = pkgs.writeShellApplication {
