@@ -106,6 +106,10 @@ let
     targetFaph = toString targetFaph;
   };
 
+  # Always single-quoted. lib.escapeShellArg leaves "en,ja" bare, and shellcheck
+  # (run by writeShellApplication) rejects a bare comma inside an array.
+  quoted = value: "'${lib.replaceStrings [ "'" ] [ "'\\''" ] value}'";
+
   train = pkgs.writeShellApplication {
     name = "mww-train";
     # `nix` itself comes from the caller's PATH: the private store must be
@@ -114,7 +118,7 @@ let
     text = ''
       private_stages=${./private-stages.nix}
       stage_arguments=(${lib.concatStringsSep " " (lib.mapAttrsToList
-        (name: value: "--argstr ${name} ${lib.escapeShellArg value}") privateStageArguments)})
+        (name: value: "--argstr ${name} ${quoted value}") privateStageArguments)})
       ${builtins.readFile ./train.sh}
     '';
   };
