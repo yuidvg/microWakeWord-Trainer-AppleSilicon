@@ -115,12 +115,18 @@ def package_model(
     name_by_wake_word: bool = False,
     artifact_slug: str = "",
     source_model: Path = DEFAULT_MODEL_PATH,
-    source_boundary_model: Path = DEFAULT_BOUNDARY_MODEL_PATH,
+    source_boundary_model: Path | None = DEFAULT_BOUNDARY_MODEL_PATH,
     boundary_calibration_path: Path = DEFAULT_BOUNDARY_CALIBRATION_PATH,
 ) -> tuple[Path, Path, Path]:
+    """Publish the detector and, unless ``source_boundary_model`` is ``None``,
+    the wake boundary model.
+
+    With ``None`` no boundary file is written and the bundle's existing
+    ``wake_boundary`` entry, if any, is carried over unchanged.
+    """
     if not source_model.exists():
         raise SystemExit(f"❌ Model not found at {source_model}")
-    if not source_boundary_model.exists():
+    if source_boundary_model is not None and not source_boundary_model.exists():
         raise SystemExit(
             f"❌ Wake boundary model not found at {source_boundary_model}; "
             "run endpoint training before packaging"
@@ -143,10 +149,8 @@ def package_model(
     if detector_hash and hashlib.sha256(source_model.read_bytes()).hexdigest() != detector_hash:
         raise SystemExit("Detector calibration belongs to a different MicroWakeWord model")
     shutil.copy(source_model, model_path)
-    shutil.copy(source_boundary_model, boundary_model_path)
-    boundary_threshold, boundary_calibration = read_boundary_threshold(
-        boundary_calibration_path
-    )
+    if source_boundary_model is not None:
+        shutil.copy(source_boundary_model, boundary_model_path)
     selected_metrics = (
         calibration.get("selected_metrics")
         if isinstance(calibration.get("selected_metrics"), dict)
@@ -223,18 +227,22 @@ def package_model(
         },
     }
 
-    publish_wake_boundary(
-        trained_dir=output_dir,
-        safe_word=basename,
-        phrase=wake_word,
-        model_path=boundary_model_path,
-        metadata={
-            "threshold": boundary_threshold,
-            "tensor_arena_size": 64 * 1024,
-            "training_strategy": "endpoint_hard_negative_v1",
-            "quality_summary": boundary_calibration.get("selected_metrics", {}),
-        },
-    )
+    if source_boundary_model is not None:
+        boundary_threshold, boundary_calibration = read_boundary_threshold(
+            boundary_calibration_path
+        )
+        publish_wake_boundary(
+            trained_dir=output_dir,
+            safe_word=basename,
+            phrase=wake_word,
+            model_path=boundary_model_path,
+            metadata={
+                "threshold": boundary_threshold,
+                "tensor_arena_size": 64 * 1024,
+                "training_strategy": "endpoint_hard_negative_v1",
+                "quality_summary": boundary_calibration.get("selected_metrics", {}),
+            },
+        )
     publish_micro_wake_word(
         trained_dir=output_dir,
         safe_word=basename,
@@ -273,6 +281,14 @@ def parse_args() -> argparse.Namespace:
         "--boundary-calibration",
         default=str(DEFAULT_BOUNDARY_CALIBRATION_PATH),
     )
+    parser.add_argument(
+        "--skip-boundary",
+        action="store_true",
+        help=(
+            "publish the detector only; an existing boundary model and its "
+            "bundle entry are left as they are"
+        ),
+    )
     parser.add_argument("--name-by-wake-word", action="store_true")
     return parser.parse_args()
 
@@ -289,7 +305,9 @@ def main() -> None:
         Path(args.output_dir),
         name_by_wake_word=bool(args.name_by_wake_word),
         artifact_slug=str(args.artifact_slug),
-        source_boundary_model=Path(args.boundary_model),
+        source_boundary_model=(
+            None if args.skip_boundary else Path(args.boundary_model)
+        ),
         boundary_calibration_path=Path(args.boundary_calibration),
     )
 

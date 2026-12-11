@@ -96,6 +96,74 @@ class PackageModelTests(unittest.TestCase):
             self.assertNotIn("tater_native", esphome_payload)
             self.assertNotIn("calibration", esphome_payload)
 
+    def test_skipping_boundary_publishes_detector_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_model = root / "source.tflite"
+            source_model.write_bytes(b"model")
+
+            model_path, bundle_path, esphome_path = package_model.package_model(
+                "Hey Tater",
+                "en",
+                root / "missing-calibration.json",
+                root / "output",
+                name_by_wake_word=True,
+                source_model=source_model,
+                source_boundary_model=None,
+            )
+
+            self.assertEqual(model_path.read_bytes(), b"model")
+            self.assertTrue(esphome_path.is_file())
+            payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+            self.assertIn("micro_wake_word", payload)
+            self.assertNotIn("wake_boundary", payload)
+            self.assertFalse(
+                (bundle_path.parent / "hey_tater.boundary.tflite").exists()
+            )
+
+    def test_skipping_boundary_keeps_previously_published_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_model = root / "source.tflite"
+            source_model.write_bytes(b"model")
+            boundary_model = root / "boundary.tflite"
+            boundary_model.write_bytes(b"boundary")
+            output = root / "output"
+
+            package_model.package_model(
+                "Hey Tater",
+                "en",
+                root / "missing-calibration.json",
+                output,
+                name_by_wake_word=True,
+                source_model=source_model,
+                source_boundary_model=boundary_model,
+            )
+            bundle_path = output / "hey_tater.wake-bundle.json"
+            boundary_before = json.loads(bundle_path.read_text(encoding="utf-8"))[
+                "wake_boundary"
+            ]
+
+            source_model.write_bytes(b"retrained model")
+            package_model.package_model(
+                "Hey Tater",
+                "en",
+                root / "missing-calibration.json",
+                output,
+                name_by_wake_word=True,
+                source_model=source_model,
+                source_boundary_model=None,
+            )
+
+            payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["wake_boundary"], boundary_before)
+            self.assertEqual(
+                (output / "hey_tater.boundary.tflite").read_bytes(), b"boundary"
+            )
+            self.assertEqual(
+                (output / "hey_tater.tflite").read_bytes(), b"retrained model"
+            )
+
     def test_non_ascii_wake_word_keeps_phrase_and_uses_unique_artifact_slug(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
