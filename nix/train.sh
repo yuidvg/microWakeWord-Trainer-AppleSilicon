@@ -1381,8 +1381,8 @@ url_path() {
 }
 store_address="$(url_path "$private_store")"
 
-# The private store is built on this Mac and nowhere else, whatever nix.conf
-# says:
+# The private store is built on this Mac and nowhere else, and it keeps its
+# finished stages, whatever nix.conf says:
 #   builders ''               a remote builder would be sent the recordings and
 #                             would keep them in its own /nix/store
 #   substitute false          no binary cache holds these stages; do not ask
@@ -1395,12 +1395,20 @@ store_address="$(url_path "$private_store")"
 #   build-dir                 the stages' working folders hold what they derive
 #                             from the recordings; keep them in the private
 #                             store
+#   min-free 0                nix.conf may have Nix collect garbage when the
+#                             disk runs low. No link leads to a stage of the
+#                             private store, so that collection removes every
+#                             finished stage, the ones this run continues from
+#                             among them. It runs when Nix writes the first new
+#                             file into the store, which is before any stage is
+#                             built, and in a dry run too
 build=(
   nix build --impure --no-link -L
   --option builders '' --option substitute false
   --option post-build-hook '' --option pre-build-hook '' --option run-diff-hook false
   --option sync-before-registering true
   --option build-dir "$private_store/state/builds"
+  --option min-free 0
   --store "local?store=$store_address/store&state=$store_address/state&log=$store_address/log"
   -f "$private_stages" "$attribute"
   "${stage_arguments[@]}"

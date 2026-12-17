@@ -606,6 +606,13 @@ collects by itself only if `nix.conf` says so (`min-free`) or a scheduled
 job runs the collector. Once the link exists, a collection removes the
 earlier stages of each chain and keeps the last one, which holds everything.
 
+The private store has no links at all, and Nix does not collect it by
+itself: `mww-train` switches `min-free` off for that store. Left on, it
+would remove every finished stage as soon as the disk runs low, at the
+start of the next training or dry run. A collection that you run on that
+store yourself removes everything in it; [Delete](#delete) has the command
+that is meant for this.
+
 **Power cuts.** A finished stage is flushed to disk before Nix records it,
 so a recorded stage is complete. For the private store `mww-train` asks Nix
 for that (`sync-before-registering`). The speech pieces, the corpus and the
@@ -755,7 +762,9 @@ between two stores:
 The private store is an ordinary Nix store at another location. Its stages
 run as your own user, on this Mac only, and take the tools built in
 `/nix/store` as paths. `mww-train` switches off what `nix.conf` may add to a
-build: remote builders, binary caches, and the hooks that run after a build.
+build: remote builders, binary caches, the hooks that run after a build, and
+the collection of garbage when the disk runs low (`min-free`; see
+[After a crash](#after-a-crash)).
 The stage definitions refuse recordings when they are evaluated for
 `/nix/store`, as happens to someone who builds `nix/private-stages.nix` by
 hand and leaves out `--store`. They also refuse a folder that is not named

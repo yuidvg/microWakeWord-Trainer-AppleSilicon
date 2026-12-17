@@ -405,6 +405,7 @@ class TrainProgramTests(unittest.TestCase):
                 "run-diff-hook": "false",
                 "sync-before-registering": "true",
                 "build-dir": f"{store}/state/builds",
+                "min-free": "0",
             },
         )
         self.assertEqual(
@@ -414,6 +415,22 @@ class TrainProgramTests(unittest.TestCase):
         self.assertIn("--no-link", call)
         self.assertIn("--print-out-paths", call)
         self.assertEqual(stat.S_IMODE(self.store.stat().st_mode), 0o700)
+
+    def test_nix_is_told_not_to_collect_the_private_store_in_a_training_and_in_a_dry_run(self):
+        # Where nix.conf sets min-free and the disk is below it, Nix collects
+        # garbage as soon as it writes a new file into a store. No link leads
+        # to a stage of the private store, so every finished stage would go,
+        # and a dry run writes such files too.
+        for arguments in ((), ("--dry-run",)):
+            with self.subTest(arguments=arguments):
+                self.log.unlink(missing_ok=True)
+
+                result = self.train(*arguments)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                call = self.build_call()
+                self.assertEqual("--dry-run" in call, bool(arguments))
+                self.assertEqual(self.options(call)["min-free"], "0")
 
     def test_values_reach_the_stages_as_they_are_written(self):
         values = {
