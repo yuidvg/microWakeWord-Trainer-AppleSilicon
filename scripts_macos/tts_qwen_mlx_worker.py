@@ -12,6 +12,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tts_resume import ClipCheckpoint
 
+import os
+
 import mlx.core as mx
 from mlx_audio.audio_io import write as write_audio
 from mlx_audio.tts import load
@@ -19,6 +21,10 @@ from mlx_audio.tts import load
 
 VOICE_DESIGN_MODEL = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit"
 VOICE_CLONE_MODEL = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-6bit"
+# Folders holding the same models, when the caller already has them. The
+# names above still identify the model in resume receipts.
+VOICE_DESIGN_SOURCE = os.environ.get("MWW_QWEN_DESIGN_MODEL_PATH", "").strip() or VOICE_DESIGN_MODEL
+VOICE_CLONE_SOURCE = os.environ.get("MWW_QWEN_CLONE_MODEL_PATH", "").strip() or VOICE_CLONE_MODEL
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -39,7 +45,7 @@ def build_bank(entries: list[dict], output_dir: Path) -> None:
     checkpoint = ClipCheckpoint(entries, output_dir, {"engine": "qwen-mlx", "model": VOICE_DESIGN_MODEL, "mode": "bank"})
     if not checkpoint.pending:
         return
-    model = load(VOICE_DESIGN_MODEL)
+    model = load(VOICE_DESIGN_SOURCE)
     for index, item in enumerate(checkpoint.pending, start=len(checkpoint.completed) + 1):
         mx.random.seed(int(item.get("seed", index)))
         result = next(
@@ -64,7 +70,7 @@ def generate_direct(entries: list[dict], output_dir: Path, batch_size: int) -> N
     checkpoint = ClipCheckpoint(entries, output_dir, {"engine": "qwen-mlx", "model": VOICE_DESIGN_MODEL, "mode": "direct"})
     if not checkpoint.pending:
         return
-    model = load(VOICE_DESIGN_MODEL)
+    model = load(VOICE_DESIGN_SOURCE)
     completed = len(checkpoint.completed)
     for batch in chunks(checkpoint.pending, max(1, batch_size)):
         mx.random.seed(int(batch[0].get("seed", completed + 1)))
@@ -97,7 +103,7 @@ def generate(
     checkpoint = ClipCheckpoint(entries, output_dir, {"engine": "qwen-mlx", "model": VOICE_CLONE_MODEL, "mode": "clone"})
     if not checkpoint.pending:
         return
-    model = load(VOICE_CLONE_MODEL)
+    model = load(VOICE_CLONE_SOURCE)
     grouped: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for item in checkpoint.pending:
         grouped[

@@ -61,23 +61,31 @@ def sample_plan(args) -> tuple[list[dict], dict]:
         return count
 
     entries = []
+    start_index = getattr(args, "start_index", 0)
     if args.model[0].suffix == ".pt":
         model = args.model[0]
         speakers = speaker_count(model)
         settings = list(product(LENGTH_SCALES, NOISE_SCALES))
-        for index in range(args.max_samples):
+        for index in range(start_index, start_index + args.max_samples):
             length, noise = settings[(index // args.sampling_batch_size) % len(settings)]
             pair = index % (speakers * speakers)
             entries.append({"id": str(index), "text": args.text, "model": str(model),
                             "speaker_1": pair // speakers, "speaker_2": pair % speakers,
                             "length_scale": length, "noise_scale": noise})
     else:
+        # The plan is a fixed sequence that repeats; a later start skips its
+        # first entries. Whole repetitions are skipped by arithmetic, so a
+        # start in the billions costs nothing.
+        repeat = sum(speaker_count(model) for model in args.model) * len(LENGTH_SCALES) * len(NOISE_SCALES)
+        position = start_index - start_index % repeat
         for model, length, noise in cycle(product(args.model, LENGTH_SCALES, NOISE_SCALES)):
             for speaker in range(speaker_count(model)):
                 if len(entries) >= args.max_samples:
                     break
-                entries.append({"id": str(len(entries)), "text": args.text, "model": str(model),
-                                "speaker_id": speaker, "length_scale": length, "noise_scale": noise})
+                if position >= start_index:
+                    entries.append({"id": str(position), "text": args.text, "model": str(model),
+                                    "speaker_id": speaker, "length_scale": length, "noise_scale": noise})
+                position += 1
             if len(entries) >= args.max_samples:
                 break
     return entries, {"engine": "piper", "policy": "upstream-sampling-v1", "models": identities,
@@ -160,12 +168,14 @@ def main() -> int:
     parser.add_argument("--model", type=Path, action="append", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--max-samples", type=int, required=True)
+    parser.add_argument("--start-index", type=int, default=0,
+                        help="Position in the sampling plan of the first clip; clips are named by position.")
     parser.add_argument("--max-speakers", type=int)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--sampling-batch-size", type=int, required=True)
     args = parser.parse_args()
-    if args.batch_size <= 0 or args.sampling_batch_size <= 0 or args.max_samples < 0:
-        parser.error("batch sizes must be positive and sample count nonnegative")
+    if args.batch_size <= 0 or args.sampling_batch_size <= 0 or args.max_samples < 0 or args.start_index < 0:
+        parser.error("batch sizes must be positive, sample count and start index nonnegative")
     if args.max_speakers is not None and args.max_speakers <= 0:
         parser.error("speaker count must be positive")
     suffixes = {model.suffix for model in args.model}

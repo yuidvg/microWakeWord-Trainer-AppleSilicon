@@ -62,8 +62,16 @@ ACOUSTIC_LIMITS = {
 }
 
 
+# Japanese writes one reading in two scripts, and Whisper picks either for the
+# same clip. Take はい、じゃーびす and ハイ、ジャービス: compared as written,
+# the two spellings share only the comma and the long mark ー. So hiragana is
+# read as the katakana of the same sound; the two blocks lie 0x60 apart.
+KATAKANA_OF_HIRAGANA = {code: code + 0x60 for code in (*range(0x3041, 0x3097), 0x309D, 0x309E)}
+
+
 def normalize_text(value: Any) -> str:
     text = unicodedata.normalize("NFKC", str(value or "")).casefold().replace("_", " ")
+    text = text.translate(KATAKANA_OF_HIRAGANA)
     text = re.sub(r"[^\w]+", " ", text, flags=re.UNICODE)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -264,6 +272,12 @@ def parse_args() -> argparse.Namespace:
         help="Use VAD only; intended for fast corpus-wide decoder-collapse filtering.",
     )
     parser.add_argument(
+        "--require-phrase-check",
+        action="store_true",
+        help="Stop instead of falling back to speech presence when the words cannot be "
+        "checked for this language.",
+    )
+    parser.add_argument(
         "--profile",
         choices=tuple(ACOUSTIC_LIMITS),
         help="Apply strict provider-specific corpus safety limits.",
@@ -356,12 +370,33 @@ def main() -> int:
     from silero_vad import load_silero_vad
 
     language = args.language.strip().lower().split("_", 1)[0]
-    try:
-        from faster_whisper.tokenizer import _LANGUAGE_CODES
-
-        semantic_checked = not args.speech_only and language in set(_LANGUAGE_CODES)
-    except Exception:
-        semantic_checked = False
+    semantic_checked = False
+    if args.speech_only:
+        print("Speech QA: speech presence only; the words are not checked (--speech-only)", flush=True)
+    else:
+        # The caller asked whether each clip says the phrase. Without the
+        # transcription library that question cannot be answered, and accepting
+        # the clips anyway would look the same as having checked them.
+        try:
+            from faster_whisper.tokenizer import _LANGUAGE_CODES
+        except Exception as error:
+            raise SystemExit(
+                f"❌ Phrase check requested, but faster-whisper cannot be imported in {sys.executable}: "
+                f"{error}. Install faster-whisper and ctranslate2 there, or pass --speech-only "
+                "to check for speech without checking the words."
+            ) from error
+        semantic_checked = language in set(_LANGUAGE_CODES)
+        if not semantic_checked and args.require_phrase_check:
+            raise SystemExit(
+                f"❌ Phrase check requested, but Whisper has no language '{language}'; "
+                "the words cannot be checked."
+            )
+        if not semantic_checked:
+            print(
+                f"⚠️ Speech QA: Whisper has no language '{language}'; the words are NOT checked, "
+                "only speech presence.",
+                flush=True,
+            )
 
     whisper_model = None
     workers = qa_workers("cpu")
@@ -372,12 +407,17 @@ def main() -> int:
         device = "cuda" if int(ctranslate2.get_cuda_device_count()) > 0 else "cpu"
         compute_type = "float16" if device == "cuda" else "int8"
         model_name = "small.en" if language == "en" else "small"
+        # A folder holding the converted model, when the caller already has it;
+        # otherwise faster-whisper downloads it into --download-root.
+        model_source = os.environ.get(
+            "MWW_WHISPER_SMALL_EN_PATH" if language == "en" else "MWW_WHISPER_SMALL_PATH", ""
+        ).strip() or model_name
         workers = qa_workers(device)
         cpu_threads = qa_cpu_threads(device, workers)
         print(f"Speech QA: {model_name} on {device} ({compute_type}); {workers} concurrent clips, {cpu_threads} CPU threads each", flush=True)
         args.download_root.mkdir(parents=True, exist_ok=True)
         whisper_model = WhisperModel(
-            model_name,
+            model_source,
             device=device,
             compute_type=compute_type,
             cpu_threads=cpu_threads,

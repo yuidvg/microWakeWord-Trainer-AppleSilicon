@@ -1,0 +1,66 @@
+{
+  "qwenVoiceDesign": {
+    "repo": "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-6bit",
+    "rev": "ffc6545dc9cb086950aa46c6cd3db490e6ece3e1",
+    "files": {
+      "config.json": "sha256-1PKkZg/ck+JtroAvrfr39UYDBPmAhxWqP+K7SCOmp78=",
+      "generation_config.json": "sha256-8bkLRRPzs0xihRBJ4kkte0xZQNrxJ2+JyCuO8EEn86o=",
+      "merges.txt": "sha256-WZurVAdQiHdLFzP96GXVvXR8vMelR8W8EmEOh04m9eM=",
+      "model.safetensors": "sha256-+zw1+MpBZfiCTd/T9LqXJmvWmbP7AD46OQhPnTZkzoc=",
+      "model.safetensors.index.json": "sha256-RmXr+cNWbUByJosmXeYhNCrTwWdsw0Tf22P3oXO9C9Y=",
+      "preprocessor_config.json": "sha256-793hAi6p12kov3qc1TE5E49bouRm6Dfwj2EFqxrxwRk=",
+      "speech_tokenizer/config.json": "sha256-7mW7kByHZmSrhwfEhxV6oabuV8ZZabKPteydwhHmgWc=",
+      "speech_tokenizer/configuration.json": "sha256-a8JtZOtQJLTR2rWlI3GVi0KSVtbJ1ZeH8fUpSlTgzr0=",
+      "speech_tokenizer/model.safetensors": "sha256-g2t7NX9epD6ImTajcJr2jf43UYgazv5Ozw29MLpXElg=",
+      "speech_tokenizer/preprocessor_config.json": "sha256-/LOAXll+eG1AZ3BuYC9miFJGQPjTOWeQ4uCbWUL8vfs=",
+      "tokenizer_config.json": "sha256-3Dwxw72u3VAWOCuzy+BzIwJnda1R9aT7VkUFmSrkpnA=",
+      "vocab.json": "sha256-yhDX6fs+0YV13R4neiV5wW0QjjLydDloSvoOELFECRA="
+    }
+  },
+  "qwenBase": {
+    "repo": "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-6bit",
+    "rev": "4e44ed4bcee28a0f89a493e07bde16e6dccd43eb",
+    "files": {
+      "config.json": "sha256-69ib6nVsf3VzSnWe4ssx7gaui9IuynaUusFWKAo05Ys=",
+      "generation_config.json": "sha256-8bkLRRPzs0xihRBJ4kkte0xZQNrxJ2+JyCuO8EEn86o=",
+      "merges.txt": "sha256-WZurVAdQiHdLFzP96GXVvXR8vMelR8W8EmEOh04m9eM=",
+      "model.safetensors": "sha256-6IwLFeduOEjKBAEhiAqXT0FzF7sqAhq5zlxlZ3DiZpM=",
+      "model.safetensors.index.json": "sha256-fe/qL3zPqvdOIq2vPx5E9KN3hdHcVlHMsPMSKuu2c08=",
+      "preprocessor_config.json": "sha256-793hAi6p12kov3qc1TE5E49bouRm6Dfwj2EFqxrxwRk=",
+      "speech_tokenizer/config.json": "sha256-7mW7kByHZmSrhwfEhxV6oabuV8ZZabKPteydwhHmgWc=",
+      "speech_tokenizer/configuration.json": "sha256-a8JtZOtQJLTR2rWlI3GVi0KSVtbJ1ZeH8fUpSlTgzr0=",
+      "speech_tokenizer/model.safetensors": "sha256-g2t7NX9epD6ImTajcJr2jf43UYgazv5Ozw29MLpXElg=",
+      "speech_tokenizer/preprocessor_config.json": "sha256-/LOAXll+eG1AZ3BuYC9miFJGQPjTOWeQ4uCbWUL8vfs=",
+      "tokenizer_config.json": "sha256-3Dwxw72u3VAWOCuzy+BzIwJnda1R9aT7VkUFmSrkpnA=",
+      "vocab.json": "sha256-yhDX6fs+0YV13R4neiV5wW0QjjLydDloSvoOELFECRA="
+    }
+  },
+  "whisperSmallEn": {
+    "repo": "Systran/faster-whisper-small.en",
+    "rev": "d1d751a5f8271d482d14ca55d9e2deeebbae577f",
+    "files": {
+      "config.json": "sha256-ZmqWBVMKwfYfqBd/NwK02s7JlmdJ5CYQg5/MMmYdX64=",
+      "model.bin": "sha256-YrKkWwXuWay0pTQbM+414EE5XTeNQYoYrP5MnnaO43o=",
+      "tokenizer.json": "sha256-kpxSUkCUNtzhs4p10au8teEy0XDY4yTk4E7ZFfotIt8=",
+      "vocabulary.txt": "sha256-/3dYh0bTolldMqtbaf/XuVziRBrFdTPLZvw+tXWhFc8="
+    }
+  },
+  "whisperSmall": {
+    "repo": "Systran/faster-whisper-small",
+    "rev": "536b0662742c02347bc0e980a01041f333bce120",
+    "files": {
+      "config.json": "sha256-tVSWrHlAp65H0sAeq0Dt/YcB/uwSKdnM47QAFDg/uCg=",
+      "model.bin": "sha256-PjBZIVBtiHKBYCPkwnPnXSQZ+4myTal7T+e84UFw1nE=",
+      "tokenizer.json": "sha256-+3tjGR6bsEUILHn9dCoxBqEsmVE6sw30oNR/pstv0Ks=",
+      "vocabulary.txt": "sha256-NM4/4cUEECez+NQpEicJk/mG28S7NM8n+VHjSh5FORM="
+    }
+  },
+  "piperLibrittsR": {
+    "files": {
+      "en_US-libritts_r-medium.pt": {
+        "url": "https://github.com/TaterTotterson/piper-sample-generator/releases/download/models/en_US-libritts_r-medium.pt",
+        "hash": "sha256-6V7lN3C/WYw1Sm5tv8lcyyWa7rUB01qGvop2dCmrD/Y="
+      }
+    }
+  }
+}

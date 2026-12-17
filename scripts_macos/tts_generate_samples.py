@@ -4,6 +4,20 @@
 Heavy model dependencies live in per-engine virtual environments.  This
 orchestrator itself is standard-library-only so it can safely run from the
 trainer environment without changing TensorFlow, PyTorch, or Transformers.
+
+By default the environments are created under --data-dir on first use and the
+models are downloaded then.  A caller that already has them (nix/tts-env.nix)
+names them in the environment instead, and nothing is installed or fetched:
+
+  MWW_PIPER_PYTHON, MWW_PIPER_ROOT   Piper interpreter and piper-sample-generator
+  MWW_QWEN_PYTHON                    interpreter with mlx-audio
+  MWW_QWEN_DESIGN_MODEL_PATH, MWW_QWEN_CLONE_MODEL_PATH
+  MWW_TTS_QA_PYTHON                  interpreter for tts_reference_qa.py
+  MWW_WHISPER_SMALL_EN_PATH, MWW_WHISPER_SMALL_PATH
+  MWW_TTS_ENGINES                    comma-separated engines this install provides;
+                                     an engine outside the list is never set up, and a
+                                     request that selects one is told so
+  MWW_TTS_LOCK_FILE                  accelerator lock shared between runs
 """
 
 from __future__ import annotations
@@ -16,11 +30,14 @@ import math
 import os
 import random
 import shutil
+import stat
 import subprocess
 import sys
+import time
 import wave
 from array import array
 from collections import Counter
+from fractions import Fraction
 from itertools import product
 from pathlib import Path
 
@@ -74,6 +91,13 @@ OMNIVOICE_PROMPT_RETRY_ROUNDS = 4
 OMNIVOICE_CORPUS_RETRY_ROUNDS = 3
 MOSS_CORPUS_RETRY_ROUNDS = 3
 FINAL_RECOVERY_ROUNDS = 12
+# A single-engine run that is not a piece is stopped after its main pass only
+# when the passes that follow are projected to leave at least this many clips
+# missing. With 1 here, up to two in five runs were stopped although the
+# passes would have finished them (simulated for 200 to 50,000 clips at
+# acceptance rates of 10 to 59 percent); with 5, fewer than one in a hundred.
+# A piece is limited by its replacement candidates instead; see cannot_finish.
+EXPECTED_SHORTFALL_TO_STOP = 5
 VOICE_BANK_REPLACEMENT_ROUNDS = 6
 OMNIVOICE_REPLACEMENT_FACTOR = 2.0
 OMNIVOICE_POSITION_TEMPERATURE = 5.0
@@ -90,8 +114,90 @@ OMNIVOICE_SOCKET_SUFFIX_RESERVE = 52
 FFMPEG_CLIP_TIMEOUT_SECONDS = 30.0
 
 
-class FFmpegRuntimeError(RuntimeError):
+class GenerationStopped(RuntimeError):
+    """A failure that no other engine and no further pass can make up for."""
+
+
+class FFmpegRuntimeError(GenerationStopped):
     """The selected FFmpeg executable cannot perform required normalization."""
+
+
+# A corpus built in pieces (nix/tts-corpus.nix) runs this program once per
+# piece. Piece i of a corpus cut into pieces of K clips draws, per engine:
+#
+#   main pass     [i * span, (i + 1) * span), where span is the number of
+#                 candidates one main pass requests for K clips
+#   replacements  PIECE_REFILL_FIRST + [i * 4K, (i + 1) * 4K)
+#
+# The main ranges adjoin without a gap or an overlap, so no two pieces draw
+# the same number. Qwen3 and Piper pick the voice by the number alone, so a
+# number has the voice it has in an unsplit run. Together the main passes
+# draw exactly the numbers of that run's main pass only where the rounding
+# agrees: each piece rounds its own count of candidates up, the unsplit run
+# rounds once. It agrees for 25,000 and for 50,000 clips per engine in
+# pieces of 1,000, and not for 1,000 Piper clips in pieces of 250 (1052
+# numbers against 1050). Qwen3's seeds are drawn anew in every pass, so
+# only the main pass of piece 0 has that run's; Piper has none. The
+# candidates that replace rejected clips come from a range no main pass
+# reaches, never from the numbers an unsplit run would go on to, and a
+# piece that uses its range up stops instead of continuing into the
+# numbers of the next piece.
+PIECE_REFILL_FIRST = 1_000_000_000
+PIECE_REFILL_FACTOR = 4
+# That range is what limits a piece, so the passes of a piece are sized to use
+# it: a pass that replaces rejected clips requests the candidates that fill
+# what is missing at the rate the engine's candidates were accepted so far in
+# the run, times this margin, so that one such pass is usually the last
+# (Generator.pass_candidates). With the fixed share an unsplit run requests
+# (DIRECT_CANDIDATE_FACTORS), a simulated piece of 1000 clips of which a
+# quarter is accepted ran out of passes in four runs of five, with a sixth to
+# a third of its range unused.
+# A fraction, so that the request is the number a reader works out by hand.
+PIECE_REFILL_MARGIN = Fraction(11, 10)
+
+
+def main_pass_candidates(engine: str, count: int) -> int:
+    """Candidates one main pass requests to end up with `count` clips."""
+    return max(count, math.ceil(count * DIRECT_CANDIDATE_FACTORS[engine]))
+
+
+def candidate_ranges(
+    engine: str, piece_index: int, piece_size: int
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """(first, end) of a piece's main pass and of its replacements."""
+    span = main_pass_candidates(engine, piece_size)
+    refill_span = PIECE_REFILL_FACTOR * piece_size
+    refill_first = PIECE_REFILL_FIRST + piece_index * refill_span
+    return (piece_index * span, (piece_index + 1) * span), (refill_first, refill_first + refill_span)
+
+
+def engine_names(configured: str | None) -> set[str] | None:
+    """The engines named in a comma-separated list; None for no list."""
+    names = {name.strip().lower() for name in (configured or "").split(",") if name.strip()}
+    return names or None
+
+
+def provided_engines() -> set[str] | None:
+    """Engines this install provides; None when it can set up any engine.
+
+    A packaged install (nix/tts.nix) names its engines in MWW_TTS_ENGINES. It
+    has no way to install another one at run time.
+    """
+    return engine_names(os.environ.get("MWW_TTS_ENGINES"))
+
+
+def comparable_signature(signature):
+    """The signature with Piper models named by file.
+
+    Manifests written before the models were recorded by name hold full paths.
+    """
+    if not isinstance(signature, dict):
+        return signature
+    models = signature.get("models")
+    if not isinstance(models, dict) or not isinstance(models.get("piper"), list):
+        return signature
+    named = [Path(str(model)).name for model in models["piper"]]
+    return {**signature, "models": {**models, "piper": named}}
 
 
 def select_omnivoice_tmpdir(configured: str = "") -> Path:
@@ -213,7 +319,14 @@ def qwen_descriptions(
     english_accent: str = DEFAULT_ENGLISH_ACCENT,
     *,
     age_group: str | None = None,
+    start: int = 0,
 ) -> list[str]:
+    """Voice instructions for candidates start … start + count - 1.
+
+    The instruction is a function of the candidate number alone, so a run that
+    begins at a later number gets the same voices an earlier, longer run would
+    have given those numbers.
+    """
     genders = ("female", "male")
     ages = ("child", "teenager", "young adult", "middle-aged adult", "elderly adult")
     if age_group is not None:
@@ -248,7 +361,7 @@ def qwen_descriptions(
     # Walking the Cartesian product sequentially clusters the leading traits
     # (the first 375 combinations are all female).  A coprime stride retains a
     # deterministic, non-repeating order while balancing every trait early.
-    for index in range(count):
+    for index in range(start, start + count):
         if age_group:
             # Small pilot batches should already contain both genders and
             # every requested age, rather than clustering the leading traits.
@@ -336,6 +449,7 @@ class Generator(BalancedVoiceGeneration):
     source_root = ROOT_DIR
     omnivoice_model = OMNIVOICE_MODEL
     ffmpeg_error_type = FFmpegRuntimeError
+    stop_error_type = GenerationStopped
     log_balanced = staticmethod(log)
     write_balanced_jsonl = staticmethod(write_jsonl)
     balanced_omni_sampling = staticmethod(omnivoice_stability_args)
@@ -362,7 +476,12 @@ class Generator(BalancedVoiceGeneration):
             ) from error
         if not relative_output.parts or self.output_dir == Path(self.output_dir.anchor):
             raise ValueError(f"Refusing unsafe TTS output directory: {self.output_dir}")
-        self.piper_root = self.data_dir / "piper-sample-generator"
+        configured_piper_root = os.environ.get("MWW_PIPER_ROOT", "").strip()
+        self.piper_root = (
+            Path(configured_piper_root).expanduser().absolute()
+            if configured_piper_root
+            else self.data_dir / "piper-sample-generator"
+        )
         self.tts_envs = self.data_dir / "tts-envs"
         self.hf_home = self.data_dir / ".cache" / "huggingface"
         self.work_root = self.output_dir.parent
@@ -407,7 +526,27 @@ class Generator(BalancedVoiceGeneration):
         self.actual_counts: dict[str, int] = {}
         self.reference_qa_batch = 0
         self.accepted_hashes: set[str] = set()
+        # Candidate numbers pick the voice, seed or speaker pair. One run counts
+        # them up from 0. A corpus built in pieces gives every piece its own
+        # ranges (see candidate_ranges), so no two pieces draw the same number.
+        self.piece_index = getattr(args, "piece_index", None)
+        self.piece_size = getattr(args, "piece_size", None)
         self.direct_attempt = Counter()
+        self.refill_attempt = Counter()
+        self.candidate_limit: dict[tuple[str, bool], int] = {}
+        if self.piece_index is not None:
+            for engine in DIRECT_CANDIDATE_FACTORS:
+                (first, last), (refill_first, refill_last) = candidate_ranges(
+                    engine, self.piece_index, self.piece_size
+                )
+                self.direct_attempt[engine] = first
+                self.refill_attempt[engine] = refill_first
+                self.candidate_limit[(engine, False)] = last
+                self.candidate_limit[(engine, True)] = refill_last
+        self.candidates_drawn = Counter()
+        self.qa_rejections: dict[str, Counter] = {}
+        self.verify_phrase = bool(getattr(args, "verify_phrase", False))
+        self.rejection_examples: dict[str, list[str]] = {}
         self.tts_retry = TTSCommandRetry()
         self.normalization_rejections = Counter()
         self.minimum_duration, self.target_duration, self.maximum_duration = duration_bounds(
@@ -453,12 +592,72 @@ class Generator(BalancedVoiceGeneration):
             and self.piper_python().is_file()
         )
 
-    def engines(self) -> list[str]:
-        return engines_for_language(
+    def mode_engines(self) -> list[str]:
+        """Engines --tts-mode selects, narrowed to --engines when that is given."""
+        selected = engines_for_language(
             self.args.language,
             self.args.tts_mode,
             piper_available=self.piper_available(),
         )
+        requested = engine_names(getattr(self.args, "engines", None))
+        return [engine for engine in selected if requested is None or engine in requested]
+
+    def engines(self) -> list[str]:
+        provided = provided_engines()
+        return [engine for engine in self.mode_engines() if provided is None or engine in provided]
+
+    def engines_not_provided(self) -> list[str]:
+        """Engines the request selects that this install does not provide."""
+        provided = provided_engines()
+        return [] if provided is None else [e for e in self.mode_engines() if e not in provided]
+
+    def pocket_left_out_message(self) -> str | None:
+        """Why --tts-mode piper_pocket cannot be made with the engines in use, or None.
+
+        The mode is Pocket TTS cloning voices, with Piper beside it; without
+        Pocket it is not that mode. Pocket is left out by a language it does
+        not speak, by an install that does not provide it, or by --engines.
+        The last narrows the mode's engines before anything else looks at
+        them, so Pocket is looked for among the engines in use, not among the
+        engines that are missing.
+        """
+        if self.args.tts_mode != "piper_pocket" or ENGINE_POCKET in self.engines():
+            return None
+        needs = "--tts-mode piper_pocket needs Pocket TTS"
+        if ENGINE_POCKET not in engines_for_language(self.args.language, self.args.tts_mode):
+            return (
+                f"{needs}, which is not available for language={self.args.language}. "
+                "Choose another --tts-mode."
+            )
+        provided = provided_engines()
+        if provided is not None and ENGINE_POCKET not in provided:
+            return (
+                f"{needs}, but this install provides only {', '.join(sorted(provided))} "
+                "(MWW_TTS_ENGINES). Choose another --tts-mode."
+            )
+        requested = engine_names(getattr(self.args, "engines", None)) or set()
+        return (
+            f"{needs}, but --engines {', '.join(sorted(requested))} leaves it out. "
+            "Add pocket to --engines, or choose another --tts-mode."
+        )
+
+    def engine_selection_message(self) -> tuple[str | None, bool]:
+        """(what to tell the user about engines the request does not get, whether it is fatal).
+
+        The dry run and the real run both ask here before anything else, so
+        the dry run refuses what the real run refuses, in the same words.
+        """
+        left_out = self.pocket_left_out_message()
+        if left_out:
+            return left_out, True
+        missing = self.engines_not_provided()
+        if not missing:
+            return None, False
+        return (
+            f"{', '.join(missing)} not used: this install provides only "
+            f"{', '.join(sorted(provided_engines()))} (MWW_TTS_ENGINES). "
+            f"The corpus is made with {', '.join(self.engines()) or 'no engine'}."
+        ), False
 
     def signature(self) -> dict:
         engines = self.engines()
@@ -477,7 +676,9 @@ class Generator(BalancedVoiceGeneration):
                 "pocket": "pocket-tts==4.0.1:bundled-language-config:torch==2.9.1",
                 "qwen_design": QWEN_DESIGN_MODEL,
                 "qwen_clone": QWEN_CLONE_MODEL,
-                "piper": [str(path) for path in self.piper_models()],
+                # By file name: the same voice in another folder (a data
+                # folder, /nix/store) is the same model.
+                "piper": [path.name for path in self.piper_models()],
             },
             "corpus_strategy": "direct_unique_candidates_with_provider_safety_gates",
             "duration_seconds": [self.minimum_duration, self.maximum_duration],
@@ -489,6 +690,12 @@ class Generator(BalancedVoiceGeneration):
         if self.balanced_enabled:
             signature["voice_mix_policy"] = self.balanced_policy()
             signature["corpus_strategy"] = "age_balanced_reference_cloning_and_voice_design" if ENGINE_QWEN3 in engines else "age_balanced_reference_cloning"
+        # Added only when set, so a corpus made before these options existed
+        # still matches its manifest.
+        if self.piece_index is not None:
+            signature["piece"] = {"index": self.piece_index, "size": self.piece_size}
+        if self.verify_phrase:
+            signature["phrase_verified"] = True
         return signature
 
     def pocket_command(self, python: Path, input_path: Path, destination: Path) -> list[str]:
@@ -502,8 +709,11 @@ class Generator(BalancedVoiceGeneration):
     def preflight_pocket_cloning(self) -> None:
         if self.args.tts_mode != "piper_pocket":
             return
-        if ENGINE_POCKET not in self.engines():
-            raise RuntimeError(f"Piper + Pocket cloning is unavailable for language={self.args.language}; choose another TTS mode.")
+        left_out = self.pocket_left_out_message()
+        if left_out:
+            # generate() has refused such a request before it comes here. A
+            # caller that starts here is told the same, before Pocket is set up.
+            raise GenerationStopped(left_out)
         self.log_balanced("→ Checking Pocket voice-cloning access before generation")
         python = self.ensure_environment(ENGINE_POCKET)
         self.run_balanced_command([
@@ -531,13 +741,22 @@ class Generator(BalancedVoiceGeneration):
             except (OSError, ValueError, KeyError, TypeError):
                 return False
         return (
-            manifest.get("signature") == self.signature()
+            comparable_signature(manifest.get("signature")) == comparable_signature(self.signature())
             and len(list(self.output_dir.glob("*.wav"))) == self.args.samples
         )
 
     def ensure_environment(self, engine: str) -> Path:
         if engine == ENGINE_PIPER:
             return self.piper_python()
+        configured = os.environ.get(
+            {ENGINE_QWEN3: "MWW_QWEN_PYTHON"}.get(engine, f"MWW_{engine.upper()}_PYTHON"), ""
+        ).strip()
+        if configured:
+            # Kept as given: resolving a venv's bin/python leaves the venv.
+            python = Path(configured).expanduser().absolute()
+            if not python.is_file():
+                raise RuntimeError(f"Missing {engine} Python environment: {python}")
+            return python
         run(
             [
                 str(ROOT_DIR / "scripts_macos" / "setup_modern_tts_envs"),
@@ -702,6 +921,9 @@ class Generator(BalancedVoiceGeneration):
 
     def _reference_qa_python(self) -> Path:
         candidates = []
+        direct = os.environ.get("MWW_TTS_QA_PYTHON", "").strip()
+        if direct:
+            candidates.append(Path(direct).expanduser().absolute())
         configured = os.environ.get("REC_VENV_DIR")
         if configured:
             candidates.append(Path(configured) / "bin" / "python")
@@ -715,7 +937,10 @@ class Generator(BalancedVoiceGeneration):
         for candidate in candidates:
             if candidate.is_file():
                 return candidate
-        raise RuntimeError(
+        # Without the interpreter no clip can be checked, whatever the engine
+        # and however many passes follow, so generation stops here instead of
+        # generating clips that are all refused.
+        raise GenerationStopped(
             "Reference QA requires the trainer recorder environment with "
             "Faster Whisper and Silero VAD installed."
         )
@@ -1219,6 +1444,126 @@ class Generator(BalancedVoiceGeneration):
             )
         return sorted(destination.glob(f"{engine}_{prefix}*.wav"))
 
+    def take_candidates(self, engine: str, count: int, prefix: str = "") -> int:
+        """Reserve `count` candidate numbers for one pass and return the first.
+
+        One run counts up from 0 through every pass. A piece of a larger corpus
+        takes its main pass and its replacements (any pass with a prefix) from
+        the ranges of candidate_ranges and stops when a range is used up. For
+        the replacements that is when fewer candidates are left than clips
+        are missing: a larger request was cut to what is left (pass_candidates).
+        """
+        replacement = self.piece_index is not None and bool(prefix)
+        counter = self.refill_attempt if replacement else self.direct_attempt
+        start = counter[engine]
+        limit = self.candidate_limit.get((engine, replacement))
+        if limit is not None and start + count > limit:
+            raise GenerationStopped(
+                f"{engine}: piece {self.piece_index} has used up its "
+                f"{'replacement' if replacement else 'main'} candidates. "
+                + self.acceptance_report(engine)
+            )
+        counter[engine] += count
+        self.candidates_drawn[engine] += count
+        return start
+
+    def replacements_left(self, engine: str) -> int | None:
+        """Candidates left in a piece's replacement range; None when the run is not a piece."""
+        limit = self.candidate_limit.get((engine, True))
+        return None if limit is None else limit - self.refill_attempt[engine]
+
+    def pass_candidates(self, engine: str, count: int, prefix: str = "") -> int:
+        """Candidates one pass requests to end up with `count` clips.
+
+        An unsplit run requests a fixed share more than `count` in every pass
+        (DIRECT_CANDIDATE_FACTORS), and so does the main pass of a piece.
+
+        A replacement pass of a piece (any pass with a prefix) goes by what
+        the run has shown so far: it requests PIECE_REFILL_MARGIN times the
+        candidates that fill `count` at the rate this engine's candidates
+        were accepted, or the fixed share when that is more. Before any
+        candidate was accepted there is no rate to go by, and the fixed share
+        is requested.
+
+        The request is cut to what is left of the piece's replacement range
+        as long as that can still fill `count`, even below the fixed share.
+        When fewer candidates are left than clips are missing it is not cut,
+        so that take_candidates refuses it and stops the piece.
+
+        Nothing is reserved here: take_candidates does that, once per pass.
+        """
+        requested = main_pass_candidates(engine, count)
+        left = self.replacements_left(engine)
+        if left is None or not prefix:
+            return requested
+        drawn = self.candidates_drawn[engine]
+        accepted = self.actual_counts.get(engine, 0)
+        if drawn > 0 and accepted > 0:
+            requested = max(requested, math.ceil(count * drawn * PIECE_REFILL_MARGIN / accepted))
+        return min(requested, left) if left >= count else requested
+
+    def acceptance_report(self, engine: str) -> str:
+        """What the checks did to this engine's candidates so far, for an error."""
+        drawn = self.candidates_drawn[engine]
+        accepted = self.actual_counts.get(engine, 0)
+        rejected = self.qa_rejections.get(engine, Counter())
+        parts = [
+            f"{accepted} of {drawn} candidate(s) were accepted" if drawn
+            else "no candidate reached the checks"
+        ]
+        if rejected:
+            parts.append(
+                "rejected by the checks: "
+                + ", ".join(f"{reason}={count}" for reason, count in sorted(rejected.items()))
+            )
+        examples = self.rejection_examples.get(engine)
+        if examples:
+            parts.append("heard instead of the phrase: " + ", ".join(f"“{text}”" for text in examples))
+        return "; ".join(parts) + "."
+
+    def cannot_finish(self, engine: str, requested: int, accepted: int, missing: int) -> str | None:
+        """Why the remaining passes are not expected to fill `missing` clips, or None.
+
+        Decided after the main pass from its acceptance rate, so that a run
+        whose checks reject too much is stopped before it generates
+        replacements for hours. It is a projection: the passes that follow
+        are taken to accept at the main pass's rate. The rate is therefore
+        taken generously (about two standard deviations high), so that a run
+        which might just finish is left to try.
+
+        What the projection is held against depends on what limits the run.
+        An unsplit run has 6 + FINAL_RECOVERY_ROUNDS passes, each requesting a
+        fixed share more than is missing; it is stopped only when it would
+        still end EXPECTED_SHORTFALL_TO_STOP clips short. A piece sizes its
+        passes by the rate (pass_candidates), so they suffice whenever its
+        replacement candidates do; it is stopped only when those are not
+        expected to fill what is missing.
+        """
+        if missing <= 0 or requested <= 0:
+            return None
+        rate = min(1.0, (accepted + 2 * math.sqrt(accepted) + 4) / requested)
+        not_reached = (
+            f"{engine}: {accepted} of {requested} candidate(s) passed the checks in the main pass. "
+            f"At that rate the remaining {missing} clip(s) are not expected to be reached"
+        )
+        available = self.replacements_left(engine)
+        if available is not None:
+            if rate * available >= missing:
+                return None
+            return (
+                f"{not_reached} with the {available} replacement candidates of this piece. "
+                + self.acceptance_report(engine)
+            )
+        passes = 6 + FINAL_RECOVERY_ROUNDS
+        per_pass = min(1.0, rate * DIRECT_CANDIDATE_FACTORS[engine])
+        left = missing * (1 - per_pass) ** passes
+        if left < EXPECTED_SHORTFALL_TO_STOP:
+            return None
+        return (
+            f"{not_reached} in the {passes} passes that follow "
+            f"(about {math.ceil(left)} would still be missing). " + self.acceptance_report(engine)
+        )
+
     def make_direct_entries(
         self,
         engine: str,
@@ -1229,15 +1574,15 @@ class Generator(BalancedVoiceGeneration):
     ) -> list[dict]:
         """Describe unique final candidates; no reusable 128-voice bank."""
 
-        start = self.direct_attempt[engine]
-        self.direct_attempt[engine] += count
+        start = self.take_candidates(engine, count, prefix)
         rng = random.Random(24051984 + start + sum(ord(ch) for ch in engine + prefix))
         descriptions = (
             qwen_descriptions(
                 QWEN_LANGUAGE_NAMES[self.args.language],
-                start + count,
+                count,
                 self.english_accent,
-            )[start:]
+                start=start,
+            )
             if engine == ENGINE_QWEN3
             else []
         )
@@ -1302,27 +1647,68 @@ class Generator(BalancedVoiceGeneration):
         reference_paths: list[Path],
         prefix: str = "",
     ) -> tuple[list[dict], list[Path]]:
+        """Reserve the candidates of one pass and run the engine on them.
+
+        A pass whose engine fails gives the count of its candidates back.
+        None of them was checked, so the run must not report them as
+        candidates the checks did not accept, and in a piece they say
+        nothing about the rate the next pass is sized by.
+
+        A replacement pass of a piece gives its numbers back as well. It is
+        sized by the acceptance rate and can hold most of the piece's
+        replacement range, which it must not use up: the pass that follows
+        draws the same numbers again. The numbers of every other pass stay
+        used: a main pass draws none from that range, and a run that is not
+        a piece counts on from where the failed pass stopped.
+        """
+        reserved = (self.refill_attempt[engine], self.candidates_drawn[engine])
+        try:
+            return self.run_direct_engine(engine, count, reference_paths, prefix)
+        except GenerationStopped:
+            raise
+        except Exception:
+            # refill_attempt counts only the replacement passes of a piece.
+            self.refill_attempt[engine], self.candidates_drawn[engine] = reserved
+            raise
+
+    def run_direct_engine(
+        self,
+        engine: str,
+        count: int,
+        reference_paths: list[Path],
+        prefix: str = "",
+    ) -> tuple[list[dict], list[Path]]:
         if count <= 0:
             return [], []
         destination_name = engine if not prefix else f"{engine}_{prefix.rstrip('_')}"
         destination = self.raw_dir / destination_name
         destination.mkdir(parents=True, exist_ok=True)
-        requested = max(count, math.ceil(count * DIRECT_CANDIDATE_FACTORS[engine]))
+        requested = self.pass_candidates(engine, count, prefix)
+        # Only a replacement pass of a piece requests anything but the fixed share.
+        sized_for_piece = requested != main_pass_candidates(engine, count)
         if engine in {ENGINE_MOSS, ENGINE_POCKET}:
             requested = min(requested, len(reference_paths))
             if requested < count:
                 log(
                     f"⚠️ {engine} has only {requested} unique accepted carrier(s) for "
-                    f"{count} requested take(s); a direct provider will fill the remainder."
+                    f"{count} requested take(s)."
                 )
+        if sized_for_piece:
+            log(
+                f"→ {engine}: {requested} candidate(s) for {count} clip(s): "
+                f"{self.actual_counts.get(engine, 0)} of {self.candidates_drawn[engine]} were accepted so far, "
+                f"and this piece has {self.replacements_left(engine)} replacement candidate(s) left"
+            )
 
         if engine == ENGINE_PIPER:
+            start = self.take_candidates(engine, requested, prefix)
             command = [
                 str(self.piper_python()),
                 str(ROOT_DIR / "scripts_macos" / "tts_piper_worker.py"),
                 self.spoken_phrase,
                 "--generator", str(self.piper_root / "generate_samples.py"),
                 "--sampling-batch-size", str(self.args.batch_size),
+                "--start-index", str(start),
                 "--max-samples",
                 str(requested),
                 "--batch-size",
@@ -1447,14 +1833,12 @@ class Generator(BalancedVoiceGeneration):
             ]
         if not semantic:
             command.append("--speech-only")
-        run(command, env=self.env)
-        results = [
-            json.loads(line)
-            for line in qa_output.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        results = self.run_speech_check(command, qa_output)
         if semantic and any(not result.get("semantic_checked") for result in results):
-            raise RuntimeError("Phrase verification is unavailable; refusing unchecked balanced samples")
+            raise GenerationStopped(
+                "Phrase verification is unavailable: the check reported clips whose words it did "
+                f"not check (language={self.args.language}). Refusing unchecked samples."
+            )
         accepted_ids = {result["id"] for result in results if result.get("accepted")}
         rejected = Counter(result.get("reason", "unknown") for result in results if not result.get("accepted"))
         if rejected:
@@ -1462,7 +1846,64 @@ class Generator(BalancedVoiceGeneration):
                 f"⚠️ {engine} safety gate rejected {sum(rejected.values())} candidate(s): "
                 + ", ".join(f"{reason}={count}" for reason, count in sorted(rejected.items()))
             )
+            self.qa_rejections.setdefault(engine, Counter()).update(rejected)
+            examples = self.rejection_examples.setdefault(engine, [])
+            for result in results:
+                heard = str(result.get("transcript") or "").strip()
+                if len(examples) >= 5:
+                    break
+                if not result.get("accepted") and heard and heard not in examples:
+                    examples.append(heard)
         return [path for path in paths if path.stem in accepted_ids]
+
+    def run_speech_check(self, command: list[str], output: Path) -> list[dict]:
+        """Run tts_reference_qa.py and return its result rows.
+
+        The check failing to run says nothing about the clips. Generating more
+        of them would not help, so it stops the run instead of counting as an
+        engine failure that another engine may fill.
+        """
+        try:
+            run(command, env=self.env)
+            return [
+                json.loads(line)
+                for line in output.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        except (subprocess.CalledProcessError, OSError, ValueError) as error:
+            raise GenerationStopped(
+                f"The speech check could not run ({error}). Its own message is above. "
+                "No clip was accepted without it."
+            ) from error
+
+    def preflight_phrase_check(self) -> None:
+        """Start the phrase check once on no clips, before anything is generated.
+
+        A missing library or model then stops the run in seconds, not after a
+        whole generation pass.
+        """
+        self.build_dir.mkdir(parents=True, exist_ok=True)
+        empty = self.build_dir / "preflight.direct-qa.jsonl"
+        output = self.build_dir / "preflight.direct-qa.results.jsonl"
+        write_jsonl(empty, [])
+        log("→ Checking that the phrase check can run")
+        self.run_speech_check(
+            [
+                str(self._reference_qa_python()),
+                str(ROOT_DIR / "scripts_macos" / "tts_reference_qa.py"),
+                "--input-jsonl", str(empty),
+                "--output-jsonl", str(output),
+                "--phrase", self.spoken_phrase,
+                "--language", self.args.language,
+                "--download-root", str(self.data_dir / "auto_train_models"),
+                "--require-phrase-check",
+            ],
+            output,
+        )
+
+    def direct_qa_options(self) -> dict:
+        """Extra arguments for qualify_direct_candidates in the direct corpus."""
+        return {"semantic": True} if self.verify_phrase else {}
 
     def normalization_filter(self, path: Path) -> str:
         speed = self.speed_by_path.get(path.resolve(), 1.0)
@@ -1547,6 +1988,11 @@ class Generator(BalancedVoiceGeneration):
         return accepted
 
     def generate(self) -> None:
+        message, fatal = self.engine_selection_message()
+        if fatal:
+            raise GenerationStopped(message)
+        if message:
+            log(f"⚠️ {message}")
         if self.balanced_enabled:
             self.generate_balanced()
             return
@@ -1557,12 +2003,15 @@ class Generator(BalancedVoiceGeneration):
         self.preflight_pocket_cloning()
         engines = self.engines()
         if not engines:
-            raise RuntimeError(
+            # The dry run reports the same; neither is a fault of the program.
+            raise GenerationStopped(
                 f"No TTS engine is available for language={self.args.language} mode={self.args.tts_mode}."
             )
         shutil.rmtree(self.build_dir, ignore_errors=True)
         self.raw_dir.mkdir(parents=True, exist_ok=True)
         self.final_dir.mkdir(parents=True, exist_ok=True)
+        if self.verify_phrase:
+            self.preflight_phrase_check()
         plan = distribute_samples(self.args.samples, engines)
         log(f"===== Direct TTS corpus plan ({self.args.tts_mode}, {self.args.language}) =====")
         if self.args.language == "en" and ENGINE_QWEN3 in plan:
@@ -1573,9 +2022,16 @@ class Generator(BalancedVoiceGeneration):
             f"   safety duration: {self.minimum_duration:.2f}–{self.maximum_duration:.2f}s; "
             "static, silence, clipping, rambling, and exact duplicates are rejected"
         )
+        log(
+            "   phrase check: every clip is transcribed and must say the phrase"
+            if self.verify_phrase
+            else "   phrase check: OFF. Clips are checked for speech, not for the words "
+            "(--verify-phrase turns it on)"
+        )
 
         accepted: list[Path] = []
         successful_engines: list[str] = []
+        main_pass: dict[str, tuple[int, int]] = {}
         # Pocket clones accepted carriers from the direct providers.
         ordered_engines = [
             engine
@@ -1590,25 +2046,47 @@ class Generator(BalancedVoiceGeneration):
                     count,
                     list(accepted),
                 )
-                qualified_paths = self.qualify_direct_candidates(engine, entries, raw_paths)
+                qualified_paths = self.qualify_direct_candidates(
+                    engine, entries, raw_paths, **self.direct_qa_options()
+                )
                 requested_accepts = min(count, self.args.samples - len(accepted))
                 normalized = self.normalize(qualified_paths, len(accepted), requested_accepts)
                 accepted.extend(normalized)
                 self.actual_counts[engine] = len(normalized)
+                main_pass[engine] = (self.candidates_drawn[engine], len(normalized))
                 if normalized:
                     successful_engines.append(engine)
                 log(f"✅ {engine}: accepted {len(normalized)} normalized sample(s)")
-            except FFmpegRuntimeError:
+            except GenerationStopped:
                 raise
             except Exception as error:
                 self.actual_counts[engine] = 0
-                log(f"⚠️ {engine} generation failed; another engine will fill its share: {error}")
+                # Whether an engine fills the share is not known here: one
+                # that is still to come can fail too, and Pocket has no
+                # carrier when no engine before it had a clip accepted. The
+                # passes below name the engine they ask, and a run that has
+                # none to ask ends short.
+                log(f"⚠️ {engine} generation failed: {error}")
 
         missing = self.args.samples - len(accepted)
+        # With one engine nothing else can fill the gap. When its own main pass
+        # shows that the checks reject too much, stop now instead of generating
+        # replacements for hours and failing at the end.
+        only = ordered_engines[0] if len(ordered_engines) == 1 and ordered_engines[0] in main_pass else None
+        if only is not None:
+            requested, passed = main_pass[only]
+            reason = self.cannot_finish(only, requested, passed, missing)
+            if reason:
+                raise GenerationStopped(reason)
+        # A run that was not stopped there is left to try: its one engine
+        # fills what is missing, also when none of its first candidates was
+        # accepted. Of a handful, that can be chance. Among several engines,
+        # one that had nothing accepted leaves its share to the others.
         fallback_candidates = [
             engine
             for engine in (ENGINE_QWEN3, ENGINE_PIPER, ENGINE_POCKET)
             if engine in successful_engines
+            or engine == only
             or (engine == ENGINE_PIPER and engine in engines and self.piper_available())
         ]
         for attempt in range(6):
@@ -1628,11 +2106,12 @@ class Generator(BalancedVoiceGeneration):
                     entries,
                     raw_paths,
                     prefix=f"fallback{attempt}_",
+                    **self.direct_qa_options(),
                 )
                 normalized = self.normalize(qualified_paths, len(accepted), missing)
                 accepted.extend(normalized)
                 self.actual_counts[engine] = self.actual_counts.get(engine, 0) + len(normalized)
-            except FFmpegRuntimeError:
+            except GenerationStopped:
                 raise
             except Exception as error:
                 log(f"⚠️ {engine} fallback failed: {error}")
@@ -1660,6 +2139,7 @@ class Generator(BalancedVoiceGeneration):
                     entries,
                     raw_paths,
                     prefix=prefix,
+                    **self.direct_qa_options(),
                 )
                 normalized = self.normalize(
                     qualified_paths,
@@ -1670,7 +2150,7 @@ class Generator(BalancedVoiceGeneration):
                 self.actual_counts[engine] = (
                     self.actual_counts.get(engine, 0) + len(normalized)
                 )
-            except FFmpegRuntimeError:
+            except GenerationStopped:
                 raise
             except Exception as error:
                 log(f"⚠️ {engine} final recovery failed: {error}")
@@ -1678,7 +2158,8 @@ class Generator(BalancedVoiceGeneration):
 
         if len(accepted) < self.args.samples:
             raise RuntimeError(
-                f"Only {len(accepted)} of {self.args.samples} samples passed normalization and QA."
+                f"Only {len(accepted)} of {self.args.samples} samples passed normalization and QA. "
+                + " ".join(f"{engine}: {self.acceptance_report(engine)}" for engine in ordered_engines)
             )
 
         # Remove any accepted overage and ensure contiguous numeric file names.
@@ -1716,6 +2197,7 @@ class Generator(BalancedVoiceGeneration):
                 "omnivoice_fixed_short_duration": True,
                 "ffmpeg_clip_timeout_seconds": FFMPEG_CLIP_TIMEOUT_SECONDS,
                 "normalization_rejections": dict(self.normalization_rejections),
+                "phrase_verified": self.verify_phrase,
             },
         }
         (self.final_dir / ".generation_manifest.json").write_text(
@@ -1726,6 +2208,65 @@ class Generator(BalancedVoiceGeneration):
         shutil.move(str(self.final_dir), str(self.output_dir))
         shutil.rmtree(self.build_dir, ignore_errors=True)
         log(f"✅ Generated {self.args.samples} ensemble sample(s) in {self.output_dir}")
+
+
+def open_accelerator_lock(data_dir: Path):
+    """Open the file whose lock serializes use of the Apple accelerator.
+
+    MWW_TTS_LOCK_FILE names one lock for every run on the machine, including
+    runs by other users (Nix build users); otherwise it is per data folder.
+    """
+    configured = os.environ.get("MWW_TTS_LOCK_FILE", "").strip()
+    if not configured:
+        lock_dir = data_dir / ".locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        return (lock_dir / "tts-apple-accelerator.lock").open("w", encoding="utf-8")
+    # The file is shared by every user, in a folder every user can write to
+    # (/tmp). So it is created in one step with its final mode, and an existing
+    # entry is used only if it is a regular file and not a link: opening
+    # through a link, or changing the mode of whatever is there, would let
+    # another user point this at one of the caller's own files.
+    previous_mask = os.umask(0)
+    try:
+        try:
+            descriptor = os.open(
+                configured, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666
+            )
+        except FileExistsError:
+            descriptor = os.open(configured, os.O_RDWR | os.O_NOFOLLOW)
+    except OSError as error:
+        raise SystemExit(
+            f"Cannot open the accelerator lock {configured}: {error}. It must be a regular file "
+            "that every user who generates speech can read and write (mode 666); remove it if "
+            "it is a link or was created with another mode."
+        ) from error
+    finally:
+        os.umask(previous_mask)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise SystemExit(f"The accelerator lock {configured} is not a regular file.")
+    return os.fdopen(descriptor, "r+", encoding="utf-8")
+
+
+def wait_for_accelerator(lock_file, interval: float = 120.0) -> None:
+    """Take the lock; while another run holds it, say so every `interval` seconds.
+
+    A piece built by Nix may wait for hours behind other pieces. Without
+    output it looks hung, and a build with max-silent-time set is killed.
+    """
+    waited = 0.0
+    while True:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            pass
+        if waited == 0:
+            log("→ Waiting for the Apple accelerator: another generation run holds it")
+        elif waited % interval < 1:
+            log(f"→ Still waiting for the Apple accelerator ({int(waited // 60)} min)")
+        time.sleep(1)
+        waited += 1
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1763,6 +2304,37 @@ def parser() -> argparse.ArgumentParser:
         "--ffmpeg",
         default=os.environ.get("MWW_FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg",
     )
+    result.add_argument(
+        "--engines",
+        default=None,
+        help="Comma-separated engines to use (qwen3, piper, pocket), e.g. one engine "
+        "for a corpus built in pieces. Narrows what --tts-mode selects.",
+    )
+    result.add_argument(
+        "--verify-phrase",
+        action="store_true",
+        help="Transcribe every clip and keep only those that say the phrase. "
+        "Stops if the transcription model is unavailable.",
+    )
+    result.add_argument(
+        "--piece-index",
+        type=int,
+        default=None,
+        help="This run makes piece N (from 0) of a corpus built in pieces of --piece-size clips "
+        "per engine. Each piece draws its voices and seeds from its own range of candidate "
+        "numbers, which no other piece uses. The pieces together are not one run of the whole "
+        "corpus cut up: a number has the voice it has in that run (Qwen3, Piper), but Qwen3's "
+        "seeds are drawn anew in every piece, and the numbers of the main passes are exactly "
+        "those of that run's main pass only at some sizes (25,000 or 50,000 clips per engine "
+        "in pieces of 1,000 among them). The candidates that replace rejected clips come from "
+        "the piece's own range, never from that run's numbers.",
+    )
+    result.add_argument(
+        "--piece-size",
+        type=int,
+        default=None,
+        help="Clips per engine in a full piece (the last piece may be smaller).",
+    )
     result.add_argument("--dry-run", action="store_true")
     return result
 
@@ -1785,28 +2357,78 @@ def main() -> int:
         raise SystemExit("--batch-size must be positive")
     if args.voice_count < 1:
         raise SystemExit("--voice-count must be positive")
+    if (args.piece_index is None) != (args.piece_size is None):
+        raise SystemExit("--piece-index and --piece-size go together")
+    if args.piece_index is not None:
+        if args.piece_index < 0 or args.piece_size < 1:
+            raise SystemExit("--piece-index must not be negative and --piece-size must be positive")
+        if args.samples > args.piece_size:
+            raise SystemExit("--samples must not exceed --piece-size: a piece holds at most that many clips")
+        if args.child_voice_mix != "off":
+            raise SystemExit("A piece is generated with --child-voice-mix off; the balanced mix is planned over the whole corpus")
+    requested = engine_names(args.engines)
+    if args.engines is not None:
+        known = set(DIRECT_CANDIDATE_FACTORS)
+        if not requested or requested - known:
+            raise SystemExit(f"--engines takes a comma-separated list of: {', '.join(sorted(known))}")
+        provided = provided_engines()
+        if provided is not None and requested - provided:
+            raise SystemExit(
+                f"--engines {', '.join(sorted(requested - provided))}: this install provides only "
+                f"{', '.join(sorted(provided))} (MWW_TTS_ENGINES)."
+            )
     generator = Generator(args)
     if args.dry_run:
         engines = generator.engines()
-        print(
-            json.dumps(
-                {
-                    "signature": generator.signature(),
-                    "plan": generator.balanced_plan() if generator.balanced_enabled else distribute_samples(args.samples, engines),
-                    "piper_available": generator.piper_available(),
-                },
-                indent=2,
+        report = {
+            "signature": generator.signature(),
+            "piper_available": generator.piper_available(),
+        }
+        # The question the real run asks first, so both refuse the same requests.
+        message, fatal = generator.engine_selection_message()
+        not_provided = generator.engines_not_provided()
+        if not_provided:
+            report["engines_not_provided"] = not_provided
+        if message:
+            report["error" if fatal else "warning"] = message
+        if fatal:
+            report["plan"] = {}
+            print(json.dumps(report, indent=2))
+            return 1
+        if not engines:
+            # Nothing is installed by a dry run, so say what is missing
+            # instead of failing while dividing the samples among no engines.
+            report["plan"] = {}
+            report["error"] = (
+                f"No TTS engine is available for language={args.language} mode={args.tts_mode}. "
+                "A dry run does not install engines; Piper counts as available only when its "
+                "interpreter, generator and model already exist."
             )
-        )
+            print(json.dumps(report, indent=2))
+            return 1
+        try:
+            report["plan"] = (
+                generator.balanced_plan()
+                if generator.balanced_enabled
+                else distribute_samples(args.samples, engines)
+            )
+        except GenerationStopped as error:
+            # The real run would stop for the same reason; the report says so.
+            report["plan"] = {}
+            report["error"] = str(error)
+            print(json.dumps(report, indent=2))
+            return 1
+        print(json.dumps(report, indent=2))
         return 0
 
-    lock_dir = generator.data_dir / ".locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    with (lock_dir / "tts-apple-accelerator.lock").open("w", encoding="utf-8") as lock_file:
-        log("→ Waiting for the Apple accelerator lock")
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    with open_accelerator_lock(generator.data_dir) as lock_file:
+        wait_for_accelerator(lock_file)
         generator.hf_home.mkdir(parents=True, exist_ok=True)
-        generator.generate()
+        try:
+            generator.generate()
+        except GenerationStopped as error:
+            # Expected ways to fail: say why, without a traceback above it.
+            raise SystemExit(f"❌ {error}") from error
     return 0
 
 

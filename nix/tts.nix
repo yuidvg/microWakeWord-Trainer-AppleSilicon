@@ -1,7 +1,15 @@
-# Packages the TTS positive-sample generator (scripts_macos/tts_generate_samples.py)
-# as a standalone CLI using Nix-pinned Python 3.11 and ffmpeg while keeping model
-# caches, optional Piper/MLX venvs, and generated WAVs under --data-dir.
-{ pkgs, trainingPython }:
+# The speech generator (scripts_macos/tts_generate_samples.py) as a
+# standalone CLI.
+#
+# Interpreters, the Piper generator and all model files are store paths from
+# tts-env.nix. Nothing is installed or downloaded when the CLI runs, and no
+# virtual environment is created under --data-dir; only the generated clips
+# and working files go there.
+#
+# One path still downloads at run time: --child-voice-mix balanced fetches
+# its reference recordings (several gigabytes) into --data-dir. Pass
+# --child-voice-mix off for a run without the network.
+{ pkgs, ttsEnv }:
 let
   inherit (pkgs) lib;
   ttsSource = lib.fileset.toSource {
@@ -21,87 +29,24 @@ let
       ../scripts_macos/tts_moss_mlx_worker.py
       ../scripts_macos/tts_reference_qa.py
       ../scripts_macos/setup_modern_tts_envs
-      ../scripts_macos/get_piper_generator.sh
     ];
   };
   python = pkgs.python311;
+  exports = lib.concatStringsSep "\n" (lib.mapAttrsToList
+    (name: value: "export ${name}=${lib.escapeShellArg value}")
+    ttsEnv.environment);
 in
 pkgs.writeShellApplication {
   name = "mww-tts";
-  runtimeInputs = [
-    python
-    pkgs.ffmpeg
-    pkgs.git
-    pkgs.curl
-    pkgs.coreutils
-    pkgs.findutils
-  ];
+  runtimeInputs = [ python pkgs.ffmpeg pkgs.coreutils ];
   text = ''
+    ${exports}
     export MWW_TTS_PYTHON=${python}/bin/python3.11
-    export MWW_FFMPEG_BIN=${pkgs.ffmpeg}/bin/ffmpeg
-    export REC_VENV_DIR="''${REC_VENV_DIR:-${trainingPython}}"
-
-    support_dir="''${WAKEWORD_TRAINER_SUPPORT_DIR:-$HOME/.taterwakewordtrainer}"
-    data_dir="''${WAKEWORD_TRAINER_DATA_DIR:-$support_dir/app/current}"
-    language="en"
-    tts_mode="hybrid"
-    dry_run=0
-
-    args=("$@")
-    i=0
-    while [[ $i -lt ''${#args[@]} ]]; do
-      arg="''${args[$i]}"
-      case "$arg" in
-        --data-dir=*) data_dir="''${arg#*=}" ;;
-        --data-dir)
-          i=$((i + 1))
-          if [[ $i -lt ''${#args[@]} ]]; then data_dir="''${args[$i]}"; fi
-          ;;
-        --language=*) language="''${arg#*=}" ;;
-        --language)
-          i=$((i + 1))
-          if [[ $i -lt ''${#args[@]} ]]; then language="''${args[$i]}"; fi
-          ;;
-        --tts-mode=*) tts_mode="''${arg#*=}" ;;
-        --tts-mode)
-          i=$((i + 1))
-          if [[ $i -lt ''${#args[@]} ]]; then tts_mode="''${args[$i]}"; fi
-          ;;
-        --dry-run|-h|--help) dry_run=1 ;;
-      esac
-      i=$((i + 1))
-    done
-
-    language="$(printf '%s' "$language" | tr '[:upper:]-' '[:lower:]_')"
-    tts_mode="$(printf '%s' "$tts_mode" | tr '[:upper:]-' '[:lower:]_')"
-
-    if [[ "$dry_run" == "0" && "$language" == en* && -z "''${MWW_PIPER_PYTHON:-}" ]]; then
-      case "$tts_mode" in
-        piper|hybrid|piper_pocket|modern|piper+pocket)
-          mkdir -p "$data_dir"
-          piper_venv="$data_dir/piper-venv"
-          if [[ ! -x "$piper_venv/bin/python" ]]; then
-            ${python}/bin/python3.11 -m venv "$piper_venv"
-          fi
-          if ! "$piper_venv/bin/python" -c "import piper_phonemize, torch" >/dev/null 2>&1 ||
-             [[ ! -f "$data_dir/piper-sample-generator/models/en_US-libritts_r-medium.pt" ]]; then
-            (
-              cd "$data_dir"
-              PY="$piper_venv/bin/python" TORCH_VERSION=2.9.0 bash ${ttsSource}/scripts_macos/get_piper_generator.sh
-            )
-          fi
-          espeak_dir="$(find "$piper_venv/lib" -maxdepth 4 -type d -name espeak-ng-data 2>/dev/null | head -n 1 || true)"
-          if [[ -n "$espeak_dir" ]]; then
-            espeak_tmp="$(mktemp -d /tmp/mww-espeak.XXXXXX)"
-            trap 'rm -rf "$espeak_tmp"' EXIT
-            ln -s "$espeak_dir" "$espeak_tmp/espeak-ng-data"
-            export ESPEAK_DATA_PATH="$espeak_tmp"
-          fi
-          export MWW_PIPER_PYTHON="$piper_venv/bin/python"
-          ;;
-      esac
-    fi
-
-    ${python}/bin/python3.11 ${ttsSource}/scripts_macos/tts_generate_samples.py "$@"
+    # The models are local folders; keep the model libraries from asking the
+    # Hugging Face hub about them.
+    export HF_HUB_OFFLINE="''${HF_HUB_OFFLINE:-1}"
+    # One lock for every generator on this machine, including Nix stages.
+    export MWW_TTS_LOCK_FILE="''${MWW_TTS_LOCK_FILE:-/tmp/mww-tts-apple-accelerator.lock}"
+    exec ${python}/bin/python3.11 ${ttsSource}/scripts_macos/tts_generate_samples.py "$@"
   '';
 }

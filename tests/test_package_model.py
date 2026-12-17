@@ -1,7 +1,10 @@
 import json
+import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts_macos import package_model
 
@@ -198,22 +201,75 @@ class PackageModelTests(unittest.TestCase):
             source_model.write_bytes(b"model")
 
             model_path, bundle_path, esphome_path = package_model.package_model(
-                "hi kevin",
+                "hey jarvis",
                 "en, ja",
                 root / "missing-calibration.json",
                 root / "output",
                 name_by_wake_word=True,
-                artifact_slug="hi_kevin",
+                artifact_slug="hey_jarvis",
                 source_model=source_model,
                 source_boundary_model=None,
             )
 
-            self.assertEqual(model_path.name, "hi_kevin.tflite")
-            self.assertEqual(esphome_path.name, "hi_kevin.esphome.json")
+            self.assertEqual(model_path.name, "hey_jarvis.tflite")
+            self.assertEqual(esphome_path.name, "hey_jarvis.esphome.json")
             esphome_payload = json.loads(esphome_path.read_text(encoding="utf-8"))
             self.assertEqual(esphome_payload["trained_languages"], ["en", "ja"])
             bundle_payload = json.loads(bundle_path.read_text(encoding="utf-8"))["micro_wake_word"]
             self.assertEqual(bundle_payload["trained_languages"], ["en", "ja"])
+
+    def test_phrase_and_name_that_begin_with_a_dash_are_read_as_values(self) -> None:
+        # The call of the package stage (nix/private-stages.nix): the options
+        # with their values in one word, then "--", then the three values.
+        arguments = [
+            "--output-dir=/out", "--artifact-slug=-tater", "--skip-boundary", "--name-by-wake-word",
+            "--", "-hey tater", "en,ja", "detection_calibration.json",
+        ]
+        with patch.object(sys, "argv", ["package_model.py", *arguments]):
+            args = package_model.parse_args()
+        self.assertEqual(
+            (args.wake_word, args.language, args.calibration),
+            ("-hey tater", "en,ja", "detection_calibration.json"),
+        )
+        self.assertEqual((args.output_dir, args.artifact_slug), ("/out", "-tater"))
+        self.assertTrue(args.skip_boundary and args.name_by_wake_word)
+
+    def test_what_mktraining_calls_blank_is_what_this_script_reads_as_nothing(self) -> None:
+        # nix/training.nix refuses a phrase, a language or a name of white
+        # space alone, because this script strips it to nothing when all the
+        # training is done. Its list holds the characters Python strips
+        # that [[:space:]] of its pattern does not.
+        source = (Path(__file__).resolve().parent.parent / "nix" / "training.nix").read_text(encoding="utf-8")
+        listed = re.search(r"whiteSpace = map \(code: [^\n]*\) \[(.*?)\];", source, re.DOTALL)
+        entries = listed.group(1).split()
+        # Every entry is four hexadecimal digits in lower case, a form JSON
+        # takes as a character after a backslash and u. Another form fails
+        # here: five digits would be another character with a digit after
+        # it. Upper case is refused so that each character has one spelling;
+        # the numbers below would show a repeat in any spelling.
+        for entry in entries:
+            self.assertRegex(entry, r'^"[0-9a-f]{4}"$')
+        codes = [int(entry.strip('"'), 16) for entry in entries]
+        self.assertEqual(len(codes), len(set(codes)))
+        stripped = {code for code in range(sys.maxunicode + 1) if chr(code).isspace()}
+        self.assertEqual(sorted(codes), sorted(stripped - set(b" \t\n\v\f\r")))
+        nothing = package_model.safe_slug("")
+        for code in sorted(stripped):
+            with self.subTest(code=f"U+{code:04X}"):
+                self.assertEqual(package_model.safe_slug(chr(code) * 2), nothing)
+                self.assertEqual(package_model.normalize_languages(f"ja,{chr(code)}"), ["ja"])
+        # What is not white space is not nothing: a name without a letter
+        # of ASCII is named by its digest, a zero-width space too, and a
+        # comma that shares each of its bytes with one of the spaces.
+        for kept in ("ジャービス", "\u200b", "ねえ\u3000ジャービス", "、"):
+            self.assertNotEqual(package_model.safe_slug(kept), nothing, kept)
+
+    def test_empty_name_in_the_stages_call_is_the_default(self) -> None:
+        with patch.object(sys, "argv", ["package_model.py", "--artifact-slug=", "--", "hey tater", "en", "c.json"]):
+            given = package_model.parse_args()
+        with patch.object(sys, "argv", ["package_model.py", "hey tater", "en", "c.json"]):
+            left_out = package_model.parse_args()
+        self.assertEqual(given.artifact_slug, left_out.artifact_slug)
 
 
 if __name__ == "__main__":

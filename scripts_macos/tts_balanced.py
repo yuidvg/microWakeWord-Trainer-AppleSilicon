@@ -44,7 +44,13 @@ class BalancedVoiceGeneration:
         engines = self.engines()
         clone_engines = [engine for engine in engines if engine != ENGINE_PIPER]
         if not clone_engines:
-            raise RuntimeError("The balanced child mix needs Qwen or Pocket TTS")
+            # No pass and no other engine can make up for this, so it is an
+            # expected stop with a reason, not a crash.
+            raise self.stop_error_type(
+                "The balanced child voice mix needs Qwen3 or Pocket TTS, and the selected engines are: "
+                f"{', '.join(engines) or 'none'}. Select one of the two (--engines, --tts-mode), "
+                "or generate without the mix (--child-voice-mix off)."
+            )
         return {
             group: distribute_samples(count, engines if group == "adult" else clone_engines)
             for group, count in weighted_counts(self.args.samples, AGE_WEIGHTS).items()
@@ -184,6 +190,9 @@ class BalancedVoiceGeneration:
         return len(normalized)
 
     def generate_balanced(self) -> None:
+        # Stops here when the engines cannot produce the mix, before several
+        # gigabytes of reference voices are downloaded for nothing.
+        self.balanced_plan()
         self.log_balanced("→ Preparing shared JIBO and SpeechOcean reference voices")
         pool = prepare_pool(self.data_dir, self.log_balanced)
         self.child_reference_pool = ReferencePool(self.data_dir, pool)
@@ -220,7 +229,7 @@ class BalancedVoiceGeneration:
         for job_index, (engine, group, kind, count) in enumerate(jobs):
             try:
                 self._accept_balanced_batch(engine, group, kind, count, f"main{job_index}", accepted)
-            except self.ffmpeg_error_type:
+            except self.stop_error_type:
                 raise
             except Exception as error:
                 failures.append(f"{engine}/{group}: {error}")
@@ -236,7 +245,7 @@ class BalancedVoiceGeneration:
                 self.log_balanced(f"→ Refilling {missing} {group} samples with {engine}; age quota stays fixed")
                 try:
                     self._accept_balanced_batch(engine, group, kind, missing, f"refill{attempt}", accepted)
-                except self.ffmpeg_error_type:
+                except self.stop_error_type:
                     raise
                 except Exception as error:
                     failures.append(f"{engine}/{group}: {error}")

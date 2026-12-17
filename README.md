@@ -165,27 +165,40 @@ explains pairing and how publishing changes the shared wake profile.
 
 ## Train with Nix and keep recordings private
 
-If you use Nix, the flake in this repository trains the MicroWakeWord
-detector as build stages. A stage runs again only when its inputs changed,
-so adding one recording does not rebuild the generated-speech features.
+If you use Nix, the flake in this repository generates the speech and trains
+the MicroWakeWord detector as build stages. A stage runs again only when its
+inputs changed, so adding one recording does not rebuild the generated-speech
+features. What the stages are built from is collected in one step up front;
+after it, generation and training run offline, and a crash costs one piece of
+work: the same command continues where it stopped. The augmentation corpora
+and negative feature sets are inputs you provide.
 
 Everything computed from your recordings is kept in a private store in your
 home directory, not in `/nix/store`, which every account on the Mac can read.
 
 ```bash
-nix run --impure .#train -- --private-store ~/.local/share/mww-private --out ./models --personal ./personal_samples --negative ./negative_samples
+nix run --impure .#train -- --private-store ~/.local/share/mww-private --out ~/wake-models --personal ~/wake-recordings/personal --negative ~/wake-recordings/negative
 ```
 
-To delete everything derived from your recordings:
+`.#train` is defined in a small flake of your own. Keep the recordings and
+the private store outside that flake's folder, as above, and do not let Git
+track them in the flake's repository: whenever the flake is evaluated, Nix
+copies the folder of the `flake.nix` into `/nix/store`, or, in a Git
+repository, everything Git tracks of that repository. `mww-train` stops when
+it sees that this would happen to them.
+
+To delete everything derived from your recordings (this needs no flake and
+builds nothing of a training):
 
 ```bash
-nix run --impure .#train -- --private-store ~/.local/share/mww-private --delete-private-store
+nix run github:yuidvg/microWakeWord-Trainer-AppleSilicon#trainProgram -- --private-store ~/.local/share/mww-private --delete-private-store
 ```
 
-`.#train` is defined in a small flake of your own. The
-[Nix guide](docs/nix.md) shows that flake and covers
+The [Nix guide](docs/nix.md) shows the flake and covers
 [handling confidential recordings](docs/nix.md#confidential-recordings) and
-[deleting data](docs/nix.md#delete).
+[deleting data](docs/nix.md#delete). It trains in three commands, which
+check the training in seconds first and keep the finished stages through a
+garbage collection; the single `nix run` above does neither.
 
 ## Your data and more help
 
@@ -197,7 +210,7 @@ versions and recordings are separate from rebuildable training data; read each
 category before deleting it.
 
 - [Advanced guide](docs/advanced.md) — source setup, sample formats, Auto Training rules, languages, model files, and development.
-- [Nix guide](docs/nix.md) — training as Nix build stages, private handling of recordings, and deleting data.
+- [Nix guide](docs/nix.md) — speech generation and training as Nix build stages, working offline, resuming after a crash, private handling of recordings, and deleting data.
 - [Issue watcher guide](docs/watcher.md) — dedicated training Macs, multi-Mac claims, recovery, and cleanup after publication.
 - [What's New](WHATS_NEW.md) and [releases](https://github.com/TaterTotterson/microWakeWord-Trainer-AppleSilicon/releases).
 - [Home Assistant wake-word setup](https://github.com/TaterTotterson/Tater-Home-Assistant-Satellites/blob/main/docs/user-guide.md#configure-wake-words).

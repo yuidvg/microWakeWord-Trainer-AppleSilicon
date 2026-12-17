@@ -12,11 +12,13 @@ let
     name = "mww-training-wheels";
     nativeBuildInputs = [ python pkgs.cacert ];
     dontUnpack = true;
+    # --platform: without it pip picks wheels by the macOS version it runs
+    # on, and the hash below would hold only on some Macs (see tts-env.nix).
     buildPhase = ''
       export HOME=$TMPDIR
       python -m venv downloader
       downloader/bin/pip download --disable-pip-version-check --no-deps \
-        --only-binary :all: --dest $out -r ${./python-requirements.lock}
+        --only-binary :all: --platform macosx_14_0_arm64 --dest $out -r ${./python-requirements.lock}
     '';
     dontInstall = true;
     dontFixup = true;
