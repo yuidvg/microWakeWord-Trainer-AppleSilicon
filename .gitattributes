@@ -1,0 +1,10 @@
+# Release builds of the Mac app: 844 MB in 130 files. They stay in the
+# repository, where the app's update check downloads them by their raw URL,
+# and are left out of archives. The tarball a Nix flake input fetches from
+# GitHub (github:<owner>/<repo>/<rev>) is an archive, so it shrinks to what
+# the rest of the repository takes.
+#
+# Nix's own git fetcher exports everything unless it is asked not to:
+#   git+file:///path/to/checkout?rev=<rev>&exportIgnore=1
+# gives the tree, and the narHash, of the GitHub tarball.
+/macos/WakeWordTrainer/releases export-ignore
