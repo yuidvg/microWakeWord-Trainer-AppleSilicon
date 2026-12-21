@@ -17,7 +17,9 @@ import array
 import ast
 import codecs
 import contextlib
+import ctypes
 import errno
+import fcntl
 import filecmp
 import hashlib
 import importlib
@@ -27,6 +29,7 @@ import json
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1797,8 +1800,7 @@ class StageTests(unittest.TestCase):
             self.assertIn("room for every stage's folder", note)
 
     def test_folder_that_is_cloned_is_taken_over_without_a_note(self):
-        (self.work / "probe").write_bytes(b"probe")
-        if stages.cloner()(self.work / "probe", self.work / "probe-clone") is not None:
+        if not self.volume_makes_clones():
             self.skipTest("the temporary folder is on a volume that makes no clones")
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             for index in range(2):
@@ -1839,6 +1841,226 @@ class StageTests(unittest.TestCase):
             out = self.stage(index, 3, minimum=500)
             with self.subTest(index=index):
                 self.assertCountEqual(os.listdir(out), [*FEATURE_SETS, *([] if index == 2 else [stages.RECORD])])
+
+    def plan_folder(self) -> Path:
+        """The plan as nix/generated-features.nix builds it: a folder that
+        holds plan.json and `corpus`, a link to the clips."""
+        folder = self.work / "plan"
+        folder.mkdir()
+        shutil.copyfile(self.work / "plan.json", folder / "plan.json")
+        (folder / "corpus").symlink_to(self.work / "generated_samples")
+        return folder
+
+    @staticmethod
+    def entries(folder: Path) -> list[tuple[str, str]]:
+        """Every entry below `folder`, and what it is. same_tree() compares
+        the files, and a link to a folder is not among them. Here it is
+        listed, as a link, and what it leads to is not."""
+        return sorted(
+            (str(Path(parent, name).relative_to(folder)), "link" if Path(parent, name).is_symlink() else kind)
+            for parent, folders, files in os.walk(folder)
+            for kind, names in (("folder", folders), ("file", files))
+            for name in names
+        )
+
+    def volume_makes_clones(self) -> bool:
+        """Whether the volume of the temporary folder makes clones. This is
+        asked of clonefile itself and not of the tool: its cloner is what
+        the tests look at, and a cloner that refuses every file would pass
+        for a volume that makes no clones."""
+        probe = self.work / "probe-of-the-volume"
+        probe.write_bytes(b"probe")
+        try:
+            made = ctypes.CDLL(None, use_errno=True).clonefile(
+                os.fsencode(probe), os.fsencode(probe.with_name("clone-of-the-probe")), 0) == 0
+        except (AttributeError, OSError):
+            made = False
+        for file in (probe, probe.with_name("clone-of-the-probe")):
+            file.unlink(missing_ok=True)
+        return made
+
+    @staticmethod
+    def contents(folder: Path) -> dict[str, bytes]:
+        """The bytes of every file below `folder`, by its place there. What
+        a link to a folder leads to is not read."""
+        return {
+            str(Path(parent, name).relative_to(folder)): Path(parent, name).read_bytes()
+            for parent, _, files in os.walk(folder)
+            for name in files
+        }
+
+    @staticmethod
+    def first_block(file: Path) -> int:
+        """Where the first byte of `file` lies on its device: fcntl
+        F_LOG2PHYS_EXT (65), which fills struct log2phys with flags, a count
+        of bytes and the place. The file is flushed first, this one alone,
+        so that its bytes lie on the device. The answer is -1 for a byte
+        that lies nowhere there, as in a hole. An empty file has no first
+        byte, and the question fails for it."""
+        with open(file, "rb") as stream:
+            os.fsync(stream.fileno())
+            return struct.unpack("=Iqq", fcntl.fcntl(stream.fileno(), 65, struct.pack("=Iqq", 0, 1, 0)))[2]
+
+    def assert_cloned(self, taken: Path, before: Path) -> None:
+        """Every file of `taken` that has the bytes of the same file in
+        `before` is a clone of it: it shares that file's blocks, so its
+        first byte lies at the same place on the device. A copy lies
+        elsewhere and takes its own room, and no note would say so here.
+        The record is left out: a stage does not take it over, and each
+        that another one follows writes its own. A file the
+        stage has added to has other bytes and is not compared, so whether
+        it was cloned before the stage added to it is not looked at. Nor
+        is an empty file compared, which has no first byte. Of a file that
+        is compared only the first byte is asked for. A hard link is not
+        told from a clone: it is the file before under a second name, and
+        lies where that file lies.
+
+        The files whose places were compared are counted, and a call that
+        compared none fails: it would have shown nothing. A file that
+        begins with a hole is not counted: it lies nowhere, and two such
+        answers show nothing."""
+        compared = 0
+        for parent, _, files in os.walk(taken):
+            for name in files:
+                mine = Path(parent, name)
+                theirs = before / mine.relative_to(taken)
+                if mine == taken / stages.RECORD:
+                    continue
+                if theirs.is_file() and mine.stat().st_size and mine.read_bytes() == theirs.read_bytes():
+                    place = self.first_block(mine)
+                    self.assertEqual(place, self.first_block(theirs), mine)
+                    if place != -1:
+                        compared += 1
+        self.assertTrue(compared, f"no file of {taken} was compared with the same file of {before}")
+
+    # The two ways a stage takes over the folder before it; see taking_over().
+    WAYS = ("cloned", "copied")
+
+    @contextlib.contextmanager
+    def taking_over(self, way: str, folders: int):
+        """Run stages so that they take the folder before them over in one
+        of the two ways. `folders` is how many of them take a folder over:
+        every stage but a first one. The two tests that use this run one
+        stage at a time in it, so what is looked at here is looked at for
+        each stage by itself.
+
+        "cloned" arranges nothing: the files are cloned where the volume of
+        the temporary folder makes clones. What is looked at here is that
+        no stage says that it copies: one that does fails the test. Where
+        the bytes of a stage's files lie is not looked at here but by
+        assert_cloned(), for the files the stage left as it took them: the
+        tests call it after each stage that took a folder over. Where the
+        volume makes no clones, the subtest is skipped before a stage
+        runs: volume_makes_clones() asks clonefile itself for that, and
+        not the tool. On such a volume the line "OK (skipped=N)" at the
+        end of a run does not say that stages clone: the subtests of this
+        way are among the N that were left out, and only the way "copied"
+        was run. On a volume that makes clones this way skips nothing.
+
+        "copied" refuses every clone, the way
+        test_folder_that_cannot_be_cloned_is_copied_and_each_stage_says_so_once
+        does. That is what a stage meets in a store on a volume that makes
+        no clones, and with --out on another volume than the folder before
+        it. A stage that copies says so once. What is looked at here is
+        the notes: they are counted, one for each of the `folders`, so a
+        stage that is run as copied has said once that it copies, and a
+        first stage has not said it. Where the bytes of its files lie is
+        not looked at. This way skips nothing.
+        """
+        if way == "cloned":
+            if not self.volume_makes_clones():
+                self.skipTest("the temporary folder is on a volume that makes no clones")
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                yield
+            # Where clones are made, no stage says that it copies.
+            self.assertNotIn("clones are not available here", said.getvalue())
+            return
+        with patch.object(stages, "cloner", lambda: lambda source, destination: "clonefile: no clones today"), \
+                contextlib.redirect_stderr(io.StringIO()) as said:
+            yield
+        # Each stage that takes a folder over says once that it copies.
+        self.assertEqual(said.getvalue().count("clones are not available here (clonefile: no clones today)"), folders)
+
+    def test_folder_that_links_its_plan_is_continued_from_and_the_link_is_left_behind(self):
+        # Nix gives every stage that another one follows .plan, a link to
+        # the folder of its plan, once the program has ended
+        # (nix/generated-features.nix says why). The next stage continues
+        # from such a folder as from one without the link, and does not
+        # take the link over: Nix gives each stage its own. That is so
+        # whether the stage clones the folder or copies it.
+        plan = self.plan_folder()
+        first = self.stage(0, 3, plan="plan/plan.json")
+        without = self.stage(1, 3, plan="plan/plan.json", out="without-the-link")
+        (first / ".plan").symlink_to(plan)
+        self.assertTrue((first / ".plan" / "corpus" / "train-0.wav").is_file())
+        before = self.entries(first), self.contents(first)
+        for way in self.WAYS:
+            with self.subTest(way=way):
+                with self.taking_over(way, 1):
+                    second = self.stage(1, 3, plan="plan/plan.json", out=f"{way}-from-the-link")
+                if way == "cloned":
+                    self.assert_cloned(second, first)
+                self.assertFalse(os.path.lexists(second / ".plan"))
+                self.assertEqual(self.entries(second), self.entries(without))
+                self.assertTrue(same_tree(second, without))
+                # The folder it continued from has its link as before, the
+                # entries it had, and in every file the bytes it had: the
+                # stage left nothing there and changed no byte.
+                self.assertEqual(os.readlink(first / ".plan"), str(plan))
+                self.assertEqual((self.entries(first), self.contents(first)), before)
+
+    def test_last_stage_after_folders_that_link_their_plan_holds_what_one_run_holds_and_nothing_else(self):
+        # The chain as Nix builds it: every stage is given plan.json in the
+        # plan's folder, and each that another one follows gets its link
+        # (as `ln -s` makes it, which needs the name to be free). Before it
+        # gets the link, such a stage holds what its program left: at its
+        # top feature sets and its record and nothing else, and no link
+        # anywhere below. Each chain is built in the two ways of
+        # taking_over(): with every folder cloned, where the volume makes
+        # clones, and with every folder copied. Every stage runs in a
+        # taking_over() of its own: one that copies has to say its one
+        # note, and one that clones must not say it, and the files it left
+        # as it took them have to share their blocks with the folder
+        # before it, which assert_cloned() looks at. The chains, by the
+        # number of their stages and the minimum of a stage:
+        #   2, 1    the last stage follows the first one directly.
+        #   3, 1    a stage that another one follows continues from the
+        #           first, and the last stage from it.
+        #   3, 500  with a minimum of 500 the first stage does all the
+        #           work, and the others only take a folder over.
+        #   2, 500  the two together: the last stage follows the first one
+        #           directly and only takes its folder over.
+        #   4, 1    a stage that another one follows continues from a stage
+        #           that has itself continued from one, which takes four
+        #           stages, and the last stage continues from that one.
+        #   4, 20   two stages do the work, and the two after them only take
+        #           a folder over: one that another stage follows, and the last.
+        # No chain has five stages or more: what a stage does only in a
+        # chain that long is not run here.
+        plan = self.plan_folder()
+        uncut = self.uncut()
+        for way in self.WAYS:
+            for count, minimum in ((2, 1), (3, 1), (3, 500), (2, 500), (4, 1), (4, 20)):
+                with self.subTest(way=way, count=count, minimum=minimum):
+                    for index in range(count):
+                        # Each stage for itself: the first takes no folder over.
+                        with self.taking_over(way, 0 if index == 0 else 1):
+                            last = self.stage(
+                                index, count, minimum=minimum, plan="plan/plan.json",
+                                out=f"{way}-of-{count}-{minimum}-{index}",
+                                previous=None if index == 0 else self.work / f"{way}-of-{count}-{minimum}-{index - 1}",
+                            )
+                        if way == "cloned" and index:
+                            self.assert_cloned(last, self.work / f"{way}-of-{count}-{minimum}-{index - 1}")
+                        if index < count - 1:
+                            # What the program left, before Nix adds its link.
+                            self.assertLessEqual(set(os.listdir(last)), {*FEATURE_SETS, stages.RECORD})
+                            self.assertNotIn("link", [kind for _, kind in self.entries(last)])
+                            (last / ".plan").symlink_to(plan)
+                    self.assertTrue(same_tree(uncut, last))
+                    # Besides the files: the same folders, and no link.
+                    self.assertEqual(self.entries(last), self.entries(uncut))
+                    self.assertNotIn("link", [kind for _, kind in self.entries(last)])
 
     def test_folder_that_exists_is_refused(self):
         self.stage(0, 2)
