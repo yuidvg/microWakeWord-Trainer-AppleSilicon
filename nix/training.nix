@@ -13,7 +13,16 @@
 #                      builds the generated-speech features, which can take
 #                      hours, and `check`. Nix starts the two side by side
 #                      when it may run several builds at once; with one build
-#                      at a time the order is its own. Build `check` first.
+#                      at a time the order is its own. Build `check` first,
+#                      and the features with `extract`: stages that Nix
+#                      builds for `train` have no link until the last of
+#                      them is built.
+#   extract            mww-features for this training (nix/features.py). It
+#                      builds the generated-speech features and makes a link
+#                      to every stage before the stage is built, so a garbage
+#                      collection that starts after a stage is finished keeps
+#                      that stage. Building the program builds `check` and no
+#                      feature.
 #   check              evaluates every private stage of this training with
 #                      its real arguments and builds none of them. It needs
 #                      neither a corpus nor a feature set, and takes seconds.
@@ -348,6 +357,30 @@ let
     exec ${program}/bin/mww-train --stage-arguments ${stageArguments} "$@"
   '';
 
+  # What mww-features is told about the feature sets: for each, its corpus,
+  # its plan and its stages, by the files of their derivations and by the
+  # places their outputs will have (nix/feature-sets.nix). builtins.toFile
+  # writes the file while the training is evaluated, and refuses text that
+  # depends on an output. So nothing that is written here can make the build
+  # of the program extract a feature: hours of work, with no link to a stage.
+  featureSets = import ./feature-sets.nix {
+    samplesList = generatedSampleList;
+    featuresList = generatedFeaturesList;
+  };
+  featureSetsFile = builtins.toFile "mww-feature-sets.json" (builtins.toJSON { sets = featureSets; });
+
+  # mww-features for this training. Like `train` it names the check, so it
+  # is not built for a training that cannot be assembled. The features are
+  # what it is run for, and it is built from none of them. The second
+  # comment names the last stage of every feature set as a file:
+  # nix/check-fetched.py finds there what the program builds when it runs,
+  # as it finds the pieces of mww-speech.
+  extract = pkgs.writeShellScriptBin "mww-features" ''
+    # This training can be assembled: ${check}
+    # It builds: ${lib.concatMapStringsSep " " (one: (lib.last one.stages).derivation) featureSets}
+    exec ${pkgs.python311}/bin/python3.11 -I ${./features.py} --sets ${featureSetsFile} "$@"
+  '';
+
   # TTS positives that are in the store without a build: a copied folder, or
   # a fixed-output derivation. Positives that a derivation builds (the corpus
   # of mkTtsCorpus) are a stage.
@@ -375,5 +408,5 @@ let
   ] ++ outsideSamples ++ import ./build-tools.nix { inherit pkgs; } ++ fetchedSources);
 in
 {
-  inherit python generatedFeatures train fetched program check;
+  inherit python generatedFeatures train extract fetched program check;
 }

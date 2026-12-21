@@ -18,8 +18,8 @@
     in
     {
       # lib.mkTraining { phrase = "hey tater"; generatedSamples = ...; ... }
-      # returns { train, check, program, generatedFeatures, python, fetched };
-      # see nix/training.nix.
+      # returns { train, extract, check, program, generatedFeatures, python,
+      # fetched }; see nix/training.nix.
       lib.mkTraining = arguments: import ./nix/training.nix ({ inherit pkgs; fetchedSources = sources; } // arguments);
 
       # lib.mkTtsCorpus { phrase = "hey tater"; engines = { piper = 25000; qwen3 = 25000; }; }
@@ -132,7 +132,7 @@
           training = arguments:
             let made = trainingOf arguments;
             in evaluated
-              ([ made.train made.fetched made.program (bundleOf made) ]
+              ([ made.train made.extract made.fetched made.program (bundleOf made) ]
                 ++ (if builtins.isList made.generatedFeatures then made.generatedFeatures else [ made.generatedFeatures ]))
               made.check;
           # Several languages and corpora, with characters that mean
@@ -192,6 +192,22 @@
                   (builtins.unsafeDiscardStringContext "ln -s ${{ inherit corpusEn corpusJa; }.${name}} generated_samples")
                   (features.plan or features).buildCommand)
                 "neither corpus" [ "corpusEn" "corpusJa" ];
+              # mww-features of the training: the text of its program, what
+              # that text depends on, and what the file it names tells it.
+              asText = builtins.unsafeDiscardStringContext;
+              extractText = made.extract.text;
+              extractContext = builtins.getContext extractText;
+              told = (builtins.fromJSON (asText (builtins.readFile (asText (afterIn "--sets" extractText))))).sets;
+              entryOf = built: { derivation = asText built.drvPath; out = asText built.outPath; };
+              mustBeTold = lib.zipListsWith
+                (samples: features: {
+                  name = "${samples.name}-${builtins.substring 0 32 (baseNameOf (asText features.outPath))}";
+                  corpus = entryOf samples;
+                  plan = if features ? plan then entryOf features.plan else null;
+                  stages = map entryOf (features.featureStages or [ features ]);
+                })
+                [ corpusEn corpusJa ]
+                made.generatedFeatures;
             in
             {
               phrase = line "phrase";
@@ -239,6 +255,30 @@
               corporaInOrder = line "generatedSamples" == "${corpusEn}:${corpusJa}";
               featureSetsInOrder = line "generatedFeatures" == lib.concatStringsSep ":" (map (features: "${features}") made.generatedFeatures);
               featureSets = map (features: "${toString (builtins.length (features.featureStages or [ features ]))} stage(s) from ${readBy features}") made.generatedFeatures;
+              extractRuns = afterIn "-I" extractText == "${./nix/features.py}";
+              extractSets = map
+                (one: "${toString (builtins.length one.stages)} stage(s), ${if one.plan == null then "no plan" else "a plan"}, from ${builtins.substring 33 (-1) (baseNameOf one.corpus.out)}")
+                told;
+              extractIsTold = told == mustBeTold;
+              extractBuildsNoFeature =
+                let
+                  builtFrom = builtins.filter (name: extractContext.${name} ? outputs) (builtins.attrNames extractContext);
+                  ofTheSets = lib.concatMap
+                    (one: map (entry: entry.derivation) ([ one.corpus ] ++ lib.optional (one.plan != null) one.plan ++ one.stages))
+                    mustBeTold;
+                in
+                builtins.elem (asText made.check.drvPath) builtFrom && lib.intersectLists builtFrom ofTheSets == [ ];
+              extractCarries =
+                builtins.filter (name: lib.hasSuffix ".drv" name && (extractContext.${name}.path or false)) (builtins.attrNames extractContext)
+                == lib.sort builtins.lessThan (map (features: asText features.drvPath) made.generatedFeatures);
+              extractListsOnce =
+                let
+                  twice = trainingOf (several // {
+                    generatedSamples = [ corpusEn corpusJa corpusEn ];
+                    generatedFeatureStages = [ 20 0 20 ];
+                  });
+                in
+                (builtins.fromJSON (asText (builtins.readFile (asText (afterIn "--sets" twice.extract.text))))).sets == told;
               # What a link to the bundle keeps, by the names of its links.
               bundle = lib.mapAttrs (_: path: "${path}") (bundleOf made).entries;
               pieces = map pieceOf corpus.chunks;
@@ -290,6 +330,28 @@
             corporaInOrder = true;
             featureSetsInOrder = true;
             featureSets = [ "20 stage(s) from corpusEn" "1 stage(s) from corpusJa" ];
+            # mww-features runs nix/features.py of this repository. The file
+            # it is started with names the feature sets in the order of the
+            # corpora: for each its folder, its corpus, its plan and every
+            # stage in order, by derivation and by place.
+            extractRuns = true;
+            extractSets = [
+              "20 stage(s), a plan, from stand-in-corpus-en"
+              "1 stage(s), no plan, from stand-in-corpus-ja"
+            ];
+            extractIsTold = true;
+            # The outputs the program is built from are its check, its
+            # interpreter and its shell. None is a corpus, a plan or a
+            # stage, so building the program extracts no feature: that is
+            # left to its run, which links every stage first.
+            extractBuildsNoFeature = true;
+            # The derivations it carries as files are the last stage of
+            # every feature set: what nix/check-fetched.py examines as the
+            # stages the program builds when it runs.
+            extractCarries = true;
+            # A corpus that is listed twice is one feature set to the
+            # program, at its first place (nix/feature-sets.nix says why).
+            extractListsOnce = true;
             bundle = {
               speech = "${self.packages.${system}.fetched}";
               training-0 = "${(trainingOf several).fetched}";

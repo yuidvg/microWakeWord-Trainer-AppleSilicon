@@ -27,7 +27,8 @@ What you get compared with the shell script:
 - **Versions are pinned.** Every Python package has a fixed version.
 
 Contents: [Requirements](#requirements) · [Set up](#set-up) ·
-[Fetch](#fetch) · [Generate speech](#generate-speech) · [Train](#train) ·
+[Fetch](#fetch) · [Generate speech](#generate-speech) ·
+[Extract the features](#extract-the-features) · [Train](#train) ·
 [After a crash](#after-a-crash) · [Check it yourself](#check-it-yourself) ·
 [Confidential recordings](#confidential-recordings) · [Delete](#delete) ·
 [Stages](#stages) · [Limits](#limits)
@@ -91,10 +92,11 @@ Create a flake that names the inputs and exposes the programs. Replace
     {
       packages.aarch64-darwin = {
         fetched = mww-trainer.lib.mkFetched { trainings = [ training ]; };
-        speech = speech.build;    # the program mww-speech
+        speech = speech.build;       # the program mww-speech
         corpus = speech.corpus;
-        check = training.check;   # can this training be assembled?
-        train = training.train;   # the program mww-train
+        check = training.check;      # can this training be assembled?
+        features = training.extract; # the program mww-features
+        train = training.train;      # the program mww-train
       };
     };
 }
@@ -223,8 +225,9 @@ finished pieces through a garbage collection while the corpus is not yet
 complete. Each link is named after what it points to, so several corpora can
 share the folder; the link `corpus` leads to the corpus built last. After an
 interruption the same command continues with the first missing piece.
-Building `.#train` builds whatever is still missing of the corpus on its
-own, so `mww-speech` is needed only for the links and the order.
+`mww-features` and the build of `.#train` generate whatever is still missing
+of the corpus on their own, so `mww-speech` is needed only for the links and
+the order.
 
 `--roots` takes exactly one folder. A value that is missing or empty stops
 the program, and so does the option given twice. The name `corpus` in that
@@ -288,11 +291,257 @@ stops before the first clip instead of accepting unchecked clips. The
 comparison ignores case, punctuation and the kind of kana: a Japanese phrase
 written in katakana is found in a transcript written in hiragana.
 
-## Train
+## Extract the features
 
 ```bash
 nix build --impure .#check
 ```
+
+```bash
+nix run --impure .#features -- --roots ./feature-roots
+```
+
+The first command takes seconds and builds nothing of the training. It
+evaluates every private stage with this training's arguments, once plain and
+once with recordings and the boundary model, and fails if the training
+cannot be assembled: a number that cannot be trained with, an empty phrase
+or language, a misspelt argument, a stage that does not evaluate.
+`.#features` and `.#train` are built from the same check, so each of them
+fails on such a mistake too, and `.#features` does so before anything is
+extracted.
+
+The second command runs `mww-features`. It extracts the generated-speech
+features in `/nix/store`: hours of work for a large corpus, in
+`generatedFeatureStages` stages. Before anything is built it makes a link to
+every stage in `--roots`, so that a garbage collection that starts after a
+stage is finished keeps that stage. Of the stages, an interruption loses at
+most the one in progress of each feature set; only a garbage collection that
+is running at that moment can also take stages that were finished since it
+started, as the next paragraph says. The same command continues after the
+last stage that is in the store. When every feature set is built, the
+program prints their store paths in the order of `generatedSamples`.
+
+**How a link keeps a stage that is not built yet.** Such a link leads to
+the place the stage will have in `/nix/store`. Nix has the link on record by
+the link's own name, and looks where it leads each time a collection runs.
+While the stage is missing, the collection passes the link over; a
+collection that starts after the stage is finished finds the stage there,
+and the link keeps it. No program has to be running for that: in such a
+collection the finished stages are kept after Ctrl-C, after `kill -9` of the
+program or of Nix, and after the Mac went down. A collection that was
+already running when a stage was finished may have read the link before the
+stage was there, and can then remove that stage: [Limits](#limits) says
+what keeps the stage in such a collection, and when nothing does.
+
+`--roots` takes exactly one folder, as for `mww-speech`. It receives:
+
+| Name | Leads to |
+|---|---|
+| `sets.json` | The file that names the feature sets and their stages. It keeps the stages' derivations. |
+| `<corpus>-<hash>/corpus` | The corpus of one feature set. The folder is named after the corpus and the hash of the feature set: another corpus, another number of stages or another script is another feature set, with a folder of its own. |
+| `<corpus>-<hash>/plan` | The plan its stages follow. |
+| `<corpus>-<hash>/stage-01-of-20`, … | Its stages. A feature set in a single stage has the one link `features` in their place. |
+| `feature-set`, `feature-set-1`, … | The finished feature sets. Nix writes these when all of them are built. |
+
+- `ls -l` shows links that lead to nothing: the stages still to be built.
+  Leave them. A collection may say `skipping invalid root` for each.
+- The links keep more than they lead to. A stage that another stage follows
+  holds a link to its plan, and the plan holds one to its corpus. Nix takes
+  such a link for a reference, and removes nothing that something in the
+  store refers to. So removing the link `corpus` alone frees nothing while
+  the link `plan`, or the link of a stage that another one follows, keeps
+  what it leads to: a collection keeps the corpus with it. And Nix refuses
+  `nix store delete` of the corpus for as long as its plan is in the store.
+  The last stage of a feature set refers to nothing. Once the feature set
+  is complete, the corpus, the plan and the stages before the last go with
+  the next collection after their links are removed, where nothing else
+  keeps them, and the last stage stays by its own link. A corpus that gets
+  no link (below) is not kept by its plan either.
+- The program removes nothing: no link, no folder and no store path. Where
+  a name it is going to write holds something else than a link into
+  `/nix/store`, it names every such name and stops before it changes
+  anything.
+- Give each training a folder of its own. What `--roots` holds of another
+  training (or of this one before its corpus or its settings changed) is
+  named in a note: the folders of its feature sets, and the links
+  `feature-set`, `feature-set-1`, … that Nix wrote for it. What they lead to
+  stays in the store, tens of gigabytes for a large corpus, until you
+  delete them. Nix writes `feature-set` anew only when this run has built
+  every feature set; until then that link keeps the earlier feature set,
+  also after you deleted its folder. Folders of your own that hold no link
+  of a feature set are not spoken of.
+- Nix records a link by its full path: the links hold under the name the
+  folder had when they were made. After `--roots`, or a folder above it,
+  was moved or renamed, the links keep nothing until the same command has
+  run again; that takes seconds when the features are built. Where the
+  folder gets another name while a run builds, the last look of that run
+  (below) has Nix make the folder anew under the name the program was
+  given, with a link to every output of the feature sets that is in the
+  store. A run that ends without that look, or before the look is through
+  (Ctrl-\, a signal during the look, a Nix that does not answer or does not
+  make a link), has not mended it. Its last lines then say what it found
+  where the links were, as in `The links that were made before the build
+  are no longer all under …`: run the same command again before the next
+  collection. The renamed folder keeps the links from before, which Nix has
+  no record of.
+- A collection reads the links when it runs. One that cannot read the
+  folder at that moment removes the stages as if they had no link: a volume
+  that is not mounted, as a disk below `/Volumes` can be, or a folder that
+  the collecting user may not enter (for `/nix/store` that user is root).
+  And whenever Nix looks at its roots while the folder is not there, it
+  removes its records of the links (`removing stale link`). From then on
+  the links keep nothing, also when the folder is back and every link is in
+  its place. Any collection does that, also one that stops early and leaves
+  the stages, and so do `nix store delete` and the commands that list roots
+  (`nix-store --gc --print-roots`, `nix-store --query --roots`). A run that
+  builds something mends this at its end: in its last look (below) it has
+  Nix record a link to every output of the feature sets that is in the
+  store anew, what was there before the run among them. A run that ends
+  without that look, or before the look is through, has not mended this
+  either, and cannot tell: it reads the links and does not ask Nix for its
+  records, so it finds each link in its place and says that the links are
+  in place. (Where it cannot read a link itself, because it may not enter
+  the folder or the disk gives an error, it says neither that nor that the
+  links are gone: `Whether the links that were made before the build are in
+  place is not known`, with the name that it could not read.) Between two
+  runs nothing mends it: once the folder is back, run the same command
+  again before the next collection, and it has Nix record every link anew.
+  The links `./features`, `./train` and `./fetched` follow the same rule:
+  where their own folder was away while Nix looked at its roots, they keep
+  nothing until the `nix build` that made them has run again. Keep
+  `--roots` on a disk that is always there.
+
+What the program says before the hours begin:
+
+- **A corpus that is not in the store, and that no hash fixes.** Nix builds
+  it as a part of this build. `Where that means generating speech, the
+  pieces it is generated in get no links: after an interruption, a garbage
+  collection removes the pieces that were finished.` For a corpus of
+  `mkTtsCorpus`, stop (Ctrl-C costs nothing yet) and run `mww-speech`
+  first, which keeps every finished piece. The note comes only where
+  nothing that was made from the corpus is left: while a plan, or a stage
+  but the last, that was made from a corpus is in the store, Nix keeps the
+  corpus there (above).
+- **A corpus that is not in the store, and that its derivation fixes by a
+  hash** (a download, or a corpus that was imported by hand under its
+  hash). The note says that Nix brings that same corpus into the store as a
+  part of this build, `or stops with what its derivation says (a corpus
+  that was imported by hand says there how to import it again)`. Where Nix
+  does not say whether a hash fixes a corpus, the note says only that Nix
+  will try to build it.
+- **A corpus that gets no link.** The link `corpus` is for a corpus that is
+  one path of `/nix/store` which the stages depend on: what `mkTtsCorpus` or
+  another derivation builds, or a folder that was copied into the store.
+  Before it makes the links of the feature sets, the program asks Nix what
+  the derivation that is named for a corpus builds: text that begins with
+  one store path and depends on another names a corpus that its stages do
+  not depend on. Such a corpus, a folder outside the store, and a store
+  path that the training names as plain text get no link, and nothing that
+  is made from them keeps them in the store. The note ends
+  `Keep that corpus yourself for as long as its stages are being built.`
+  A corpus that changes, or is made again, under a plan that stays stops
+  the next stage; *When a stage refuses its corpus* in
+  [After a crash](#after-a-crash) names the way out. Where the training's
+  text gives no corpus to name the folder of the feature set after, that
+  folder is `generated-features-<hash>`.
+- **A feature set in a single stage** (`generatedFeatureStages = 0`). It
+  gets its link, and an interruption still loses all of it.
+- **Fewer builds at a time than feature sets.** The feature sets of several
+  corpora are extracted side by side, as far as `max-jobs` allows
+  (`nix config show max-jobs`). The note names the setting that runs them
+  all at once: `NIX_CONFIG='max-jobs = 2'` in front of the command.
+
+A feature set that fails does not stop the others, and the same command
+builds what is left. (One failure comes back with every run: *When a stage
+refuses its corpus* in [After a crash](#after-a-crash) is about it.) The
+program ends with status 0 when every feature set is built, and with 1 when
+a stage failed, when Nix could not do what it was asked or could not be
+started, or when the store paths could not be written to stdout. It ends
+with 2 when it refused to start: before it asked Nix for anything, and
+before it made a link. A run that a signal ended has the status 129, 130,
+143 or 131, as described below.
+
+**Stopping it, and leaving it to run.** The program starts every Nix in a
+session of its own, so a signal reaches Nix through the program and from
+nowhere else.
+
+- Ctrl-C, SIGTERM and a terminal that is closed (SIGHUP) are passed on to
+  the Nix that builds, which stops the stages. Before it passes the first
+  of them on, the program takes an early look at the links: it has Nix link
+  the newest output that the run has finished of each feature set once
+  more, which takes a moment. When that Nix has ended, it takes its last
+  look: Nix links every output of the feature sets that is in the store
+  once more, the corpus and the plan with the stages, and what was there
+  before the run with what the run finished. The program says so, as in
+  `Linking the 7 outputs that are in the store once more …`
+  (a run that found every output in the store when it began takes no last
+  look: Nix made each of the links a moment before). Then it says how far
+  each feature set is, and ends with status 130, 143 or 129, by the first
+  signal that arrived. Where Nix did not make one of the links of that
+  look, the look stops there, and the program says what Nix said in place
+  of how far the feature sets are: the output of that link may be gone,
+  and the same command says how far they are. [Limits](#limits) says what
+  the two looks are for.
+- The Nix that builds is sent one of these three signals and no second: to
+  Nix they are one signal, and a second one can make it crash as it ends
+  ([Limits](#limits)). So pressing Ctrl-C again, or closing the terminal
+  after Ctrl-C, does nothing more to Nix. A further signal still counts for
+  the looks. During the early look it stops the look and is passed on at
+  once, in place of the signal that was held for the look. During the last
+  look it ends the look there, and the last line then begins `Interrupted
+  again during the last look at the links, which was not completed.`
+  (without `again` where no signal came before that look). A terminal that
+  is closed can bring its hangup twice (under zsh the shell sends one, and
+  the system another when the shell has ended): the program takes the
+  second SIGHUP of a run for the same hangup, whenever it comes, so it
+  stops no look, and neither does a second `kill -HUP`. A third does, and
+  so do SIGINT, SIGTERM and Ctrl-\.
+- Ctrl-\ (SIGQUIT) is passed on at once, whatever came before, and ends the
+  Nix that builds where it is: it is what ends a Nix that did not end by
+  its one signal ([Limits](#limits) says when that happens). No look at the
+  links is taken after it: the program says `Ended by SIGQUIT, without the
+  last look at the links.` The status is 131 wherever Ctrl-\ was among the
+  signals of a run.
+- A program that is killed outright (`kill -9`) leaves its Nix building,
+  and so does Ctrl-Z, which stops the program alone. That Nix finishes the
+  feature sets and writes `feature-set` itself, and the same command can be
+  run beside it: Nix builds a stage once, and the second run waits for it.
+  Ctrl-C in that second run ends the second run alone: the Nix that was
+  left builds on. To stop that Nix, find it:
+
+  ```bash
+  pgrep -fl 'nix build --keep-going -L --out-link'
+  ```
+
+  Take the line whose `--out-link` lies in your own `--roots` (the line
+  names the folder by its full path, as it lies on the disk), and end that
+  Nix with `kill` and the number at the start of the line. What it was
+  building is then lost like any stage in progress.
+- A signal that the program was started to ignore never reaches its Nix. So
+  the hours of extraction can be left to run without the terminal: build
+  the program, and start it behind `nohup`.
+
+  ```bash
+  nix build --impure .#features --out-link ./features
+  ```
+
+  ```bash
+  nohup ./features/bin/mww-features --roots ./feature-roots > features.log 2>&1 &
+  ```
+
+  `./features` is the program as the flake was when the first command ran:
+  after a change to the flake, run the first command again, or the second
+  one runs the old program, for the training as it was. The link keeps
+  more than the program: the file that names the feature sets, the
+  derivation of every stage, and the inputs that these name and that were
+  copied into the store, the augmentation corpora among them.
+  [Delete](#delete) names it with the other links.
+
+  `nohup` in front of `nix run` does not do this: `nix run` hands the
+  program every signal at its default, and a closed terminal then stops the
+  stages. Inside `tmux` or `screen` either command runs on.
+
+## Train
 
 ```bash
 nix build --impure .#train --out-link ./train
@@ -302,21 +551,18 @@ nix build --impure .#train --out-link ./train
 ./train/bin/mww-train --private-store ~/.local/share/mww-private --out ~/wake-models --personal ~/wake-recordings/personal --negative ~/wake-recordings/negative
 ```
 
-The first command takes seconds and builds nothing of the training. It
-evaluates every private stage with this training's arguments, once plain and
-once with recordings and the boundary model, and fails if the training
-cannot be assembled: a number that cannot be trained with, an empty phrase
-or language, a misspelt argument, a stage that does not evaluate. `.#train`
-is built from the same check, so the second command alone fails on such a
-mistake too. Run the check first all the same: Nix builds the check and the
-first feature stage side by side, or, with one build job at a time, in an
-order it chooses.
+The first command builds `mww-train` for this training. With the features
+extracted it takes seconds, and its link keeps the corpus and the finished
+feature sets through a garbage collection. The second command trains.
+`nix run --impure .#train -- ...` does both in one go and leaves no link.
 
-The second command builds what the training needs in `/nix/store`: the
-corpus, if a stage generates it, and the generated-speech features, which
-take hours for a large corpus. Its link keeps both through a garbage
-collection. The third command trains. `nix run --impure .#train -- ...` does
-the second and third in one go and leaves no link.
+Where the features are not built yet, the first command extracts them
+itself. Until `./train` exists, which is when the last stage is built,
+nothing but the running build keeps a finished stage: after an
+interruption, a garbage collection before the next run removes every one.
+And Nix does not wait for the check: it builds the check and the first
+feature stage side by side, or, with one build job at a time, in an order
+it chooses. So extract the features with `mww-features` first.
 
 | Argument | Meaning |
 |---|---|
@@ -356,11 +602,14 @@ Unicode count as white space.
 
 **Features built by an earlier version.** The staged features are a new
 store path, so they are extracted once more after an update, and for a large
-corpus the new set may not fit beside the old one. `generatedFeatureStages =
-0` keeps the path the single stage always had: features that are built stay
-in use. Switch a corpus to stages when its features have to be extracted
-anyway. That is so for the generated features, in `/nix/store`. In the
-private store every stage is built once more after that update, whatever
+corpus the new set may not fit beside the old one. That holds also for a
+chain that an earlier version built in stages: its plan did not link its
+corpus, so plan and stages are other store paths now, and nothing of the
+old chain is continued. `generatedFeatureStages = 0` keeps the path the
+single stage always had: features that are built stay in use. Switch a
+corpus to stages when its features have to be extracted anyway. That is so
+for the generated features, in `/nix/store`. In the private store every
+stage is built once more after that update, whatever
 `boundaryFeatureStages` is: each stage there is now given only the scripts
 it runs, which makes it another stage than the one that was built.
 
@@ -425,7 +674,7 @@ first unfinished one:
 | Interrupted during | Lost |
 |---|---|
 | Speech generation | The piece being generated (up to `chunkSize` clips) |
-| Features of generated speech | The stage in progress (a twentieth of the corpus by default) |
+| Features of generated speech | The stage in progress of each corpus (a twentieth of it by default) |
 | Features of the boundary model's clips (`--with-boundary`) | The stage in progress (a twentieth of the clips by default) |
 | Features of your recordings | That feature set |
 | Training | The stretch in progress (up to `trainingSegmentSteps` steps) |
@@ -454,10 +703,12 @@ boundary model's clips are built the same way, as stages of the private
 store.
 
 Each stage but the last leaves a record in its folder (`.stage.json`): the
-SHA-256 of the plan file it was built from and how far it got. The stage
-after it continues only from a folder whose record names the same plan file
-and ends where it starts, so a folder of another plan or of a stage that did
-not end is refused. Another plan is the plan of the other feature set, of
+SHA-256 of the plan file it was built from and how far it got. (In
+`/nix/store` such a stage also holds the link `.plan`, and its plan the link
+`corpus`; [Stages](#stages) says what they are for.) The stage after it
+continues only from a folder whose record names the same plan file and ends
+where it starts, so a folder of another plan or of a stage that did not end
+is refused. Another plan is the plan of the other feature set, of
 another corpus, of the same corpus listed in another order by its folder or
 with other speaker metadata, or one read from another `make_features.py` (the
 plan names that file, and a stage refuses the plan of another). What the
@@ -484,6 +735,84 @@ two, so a plan in which any of them was changed by hand is refused. Which
 clip stands in which set is the plan's own decision, and a stage takes it as
 the plan has it. A stage that is refused for its plan, for the folder before
 it, for the corpus or for its speaker metadata creates no folder of its own.
+
+**When a stage refuses its corpus.** The stage then ends with the sentence
+`The plan was made from another corpus.` What it was given to read is not
+the corpus its plan was made from: clips are missing or are other clips, or
+the speaker metadata has changed. Generated speech does not come out the
+same twice, so a corpus that is made again under a plan that stays is
+another corpus. That is so where Nix repairs a damaged corpus by building
+it again, and where a corpus that nothing kept in the store (one that gets
+no link, in [Extract the features](#extract-the-features)) went with a
+collection and was built again. A folder outside the store whose clips were
+changed is another corpus as well. Every run of the same command then stops
+at that stage. If you have the corpus as it was (a copy of a folder of your
+own, say), put it back and run the same command. Otherwise start that
+feature set over, once nothing builds for this training any more: while a
+run goes on with another feature set, its Nix holds the plan and the newest
+stage of this one, and Nix refuses to delete them (`still alive`). Wait for
+that run to end, or stop it at the price of the stage in progress. The
+program names the folder of each feature set below `--roots` in its lines
+`── feature set …`. In the folder of this one, note where the links `plan`
+and `stage-…` lead, remove them, and delete what they led to in one
+`nix store delete`:
+
+```bash
+readlink plan stage-* > old-chain
+rm plan stage-*
+nix store delete $(cat old-chain)
+```
+
+Then run the same command: it makes the links anew and builds that feature
+set from the plan on, from the corpus as it is now. The plan and the stages
+are named together, and their links are removed first, because Nix refuses
+to delete the plan while a stage that links it is left, as it refuses the
+corpus while its plan is left. Of the stages that were not built yet, Nix
+says `don't know how to build these paths`, and deletes the others all the
+same. `old-chain` is the note of where the links led; it can go afterwards.
+
+Nix refuses that deletion (`still alive`) also while something else keeps
+the plan or a stage, or refers to the plan; it may have deleted some of the
+stages by then. Where this training was run with another `--roots` before
+and that folder is still there, its links keep them: remove `plan` and
+`stage-…` in the folder of this feature set there as well, and run the
+third line again. And another feature set can follow the same plan. The
+plan does not depend on `generatedFeatureStages`,
+`generatedFeatureStageMinimum` or the augmentation corpora: the feature set
+of this corpus from before one of them was changed follows the same plan,
+and each of its stages but the last refers to it, also after its folder of
+links was deleted, until a collection has removed those stages. Where that
+feature set is not complete, it does not go on either: its next stage
+refuses the corpus as well. Add the stages that refer to the plan to the
+note:
+
+```bash
+nix-store --query --referrers "$(head -n 1 old-chain)" >> old-chain
+```
+
+Where such a feature set still has a folder of links, in this `--roots` (the
+program's note names it as not of this training) or in another, remove its
+links `plan` and `stage-…` there as well, all but the link to its last
+stage: the last stage refers to nothing, and a feature set that is built
+stays built. Remove this folder's `plan` and `stage-…` once more if the same
+command has made them anew, and run the third line again.
+
+Where `nix.conf` sets `keep-outputs = true`, Nix refuses that deletion as
+well (`still alive`). A user whom Nix trusts sets the option aside for this
+one command:
+
+```bash
+nix store delete --option keep-outputs false $(cat old-chain)
+```
+
+Anybody else is told `you are not a trusted user`, and the deletion is
+refused again. Then remove the link `sets.json` in `--roots` as well, and
+`./features` if you made that link: with this setting they keep the plan and
+the stages, through the stages' derivations. Where another `--roots` holds
+links of this feature set, or of one that follows the same plan (above),
+remove its `sets.json` too. The next collection takes them, and the same
+command starts the feature set over (build `./features` again first, where
+you start the program from it).
 
 Nix removes a stage's working folder when the stage ends, also when the
 stage is killed. When Nix itself is killed, or the Mac goes down, the folder
@@ -597,14 +926,35 @@ whose later ones only take the folder over. With `--with-boundary` on such a
 volume, set `boundaryFeatureStages = 0`.
 
 **Garbage collection.** Nix keeps a finished stage for as long as a link
-leads to it. `mww-speech --roots` makes a link for every piece. The feature
-stages get theirs from `--out-link ./train`, and that link exists only once
-the last of them is built. So do not collect garbage (`nix store gc`,
-`nix-collect-garbage`) while features are being extracted, or between an
-interruption and the next run: the stages that are finished would go. Nix
-collects by itself only if `nix.conf` says so (`min-free`) or a scheduled
-job runs the collector. Once the link exists, a collection removes the
-earlier stages of each chain and keeps the last one, which holds everything.
+leads to it, and a collection removes it otherwise. A collection is
+`nix store gc` or `nix-collect-garbage`, run by hand or by a scheduled job,
+and Nix runs one by itself where `nix.conf` sets `min-free` and the disk
+runs low.
+
+- `mww-speech --roots` makes the link to a piece when the piece is finished.
+- `mww-features --roots` makes the links to all stages before the first one
+  is built, so a collection keeps every stage that was finished before the
+  collection started, whatever became of the program by then; see
+  [Extract the features](#extract-the-features). That holds also while
+  features are being extracted, and between an interruption and the next
+  run. A stage that is finished while a collection is running can be taken
+  by that collection; [Limits](#limits) says when.
+- The build of `.#train` without `mww-features` before it makes one link,
+  `./train`, and only when the last feature stage is built. Until then the
+  running build alone keeps the stages it still builds on. After an
+  interruption (Ctrl-C, a crash, a power cut) a collection before the next
+  run removes every finished stage. The same holds for a build of your own
+  that names `training.train`.
+
+Once `./train` exists, it keeps the last stage of each chain, which holds
+everything. With Nix's default settings the earlier stages and the plan are
+kept by the folder of `--roots` alone: when you delete it, the next
+collection removes them. They take little room of their own, as described
+above. Where `nix.conf` sets `keep-outputs = true` and leaves
+`keep-derivations` at its default, `./train` keeps the whole chain, and so
+does `./features` where you made that link
+([Extract the features](#extract-the-features)): the earlier stages go when
+`./train` and `./features` are deleted as well.
 
 The private store has no links at all, and Nix does not collect it by
 itself: `mww-train` switches `min-free` off for that store. Left on, it
@@ -628,7 +978,13 @@ nix store verify --no-trust --all --store "local?store=$HOME/.local/share/mww-pr
 
 For the private store, deleting it and training again is the simple repair.
 For `/nix/store`, delete the damaged piece with `nix store delete` after
-removing its link, and run `mww-speech` again.
+removing its link, and run `mww-speech` again. That is for a piece of
+speech. A corpus that a plan was made from is not deleted like this: Nix
+refuses it while the plan is in the store (but for a corpus that gets no
+link, in [Extract the features](#extract-the-features), which its plan does
+not keep). And where Nix repairs a corpus by generating its speech again,
+the clips are other clips, which the stages that follow refuse: see *When a
+stage refuses its corpus* above.
 
 ## Check it yourself
 
@@ -643,17 +999,24 @@ In a checkout of this repository, name the flake as
 `"git+file://$PWD?exportIgnore=1"` and not as `.`: the plain form copies the
 app's release builds, 844 MB, into the store with it.
 
-**That a training can be assembled.** `nix build --impure .#check`, or
-`mww-train --dry-run` without `--private-store`; see [Train](#train). The
-check runs inside a build, with the Nix of nixpkgs and not the one on your
-`PATH`. In this repository `nix flake check "git+file://$PWD?exportIgnore=1"`
+**That a training can be assembled.** `nix build --impure .#check` (see
+[Extract the features](#extract-the-features)), or `mww-train --dry-run`
+without `--private-store` (see [Train](#train)). The check runs inside a
+build, with the Nix of nixpkgs and not the one on your `PATH`. In this
+repository `nix flake check "git+file://$PWD?exportIgnore=1"`
 does the same for two example trainings, one plain and one with several
 languages and corpora, from inputs that are never built. It also evaluates,
 without building them, the program for each training, the bundles and two
 small speech corpora, one in English and one in Japanese, and it tries a
 list of values that `mkTraining` must refuse. And it compares
 `make_features.py` with the file `feature_stages.py` names, since the
-feature stages run with no other.
+feature stages run with no other. One of its checks builds something, in
+seconds: `feature-stage-links` builds two short chains of feature stages as
+`nix/generated-features.nix` writes them, around a stand-in for the stages'
+program. It holds what keeps a corpus in the store: the plan links its
+corpus, every stage that another one follows links its plan, the last
+stage links nothing, and Nix has exactly these on record as the references
+of each output.
 
 **That the bundle is complete.** `check-fetched.py` builds nothing. It
 answers: if `/nix/store` held only the bundle and what it refers to, what
@@ -662,10 +1025,12 @@ would have to be downloaded, or if a stage is one that Nix asks a binary
 cache for before it builds it: offline, Nix stops there. The number it gives
 counts derivations. A name that several of them carry is listed once with
 their number: the feature stages of two corpora, and `mww-train`, which is
-the program and its wrapper for one training.
+the program and its wrapper for one training. For `.#speech` and
+`.#features` the list holds what the program builds when it runs: the
+pieces and the corpus, and the feature stages.
 
 ```bash
-./fetched/speech/python/bin/python3 ./fetched/speech/mww-trainer-source/nix/check-fetched.py ./fetched $(nix path-info --impure --derivation .#train .#speech)
+./fetched/speech/python/bin/python3 ./fetched/speech/mww-trainer-source/nix/check-fetched.py ./fetched $(nix path-info --impure --derivation .#train .#speech .#features)
 ```
 
 **That a stage runs with the network blocked.** `replay-stage-offline.py`
@@ -683,6 +1048,39 @@ small=$(nix path-info --impure --derivation .#small)
 
 The script takes any built stage's `.drv`, so the generated-speech features
 are checked the same way.
+
+**That the links keep the stages.** `tests.test_features_program` (the
+command is below) runs `mww-features` with the `nix` on `PATH`, in a store
+of its own in a temporary folder, on stand-in stages that take no time. It
+kills the program and its Nix in the middle of a chain, collects that store
+and looks at what is left: the finished stages are, and a finished stage
+that no link leads to is not. It also has Nix collect by itself
+(`min-free`), sends the signals, starts the program as `nohup` does, lets a
+stage fail, moves the folder of the links away or gives it another name,
+also while a run builds, and removes links to see what a plan and a stage
+keep in the store. Every one of these runs is done twice: with the store
+opened directly, and through a daemon of the test's own for that store,
+which is how `/nix/store` is reached on a Mac (the Nix that the program
+starts writes a link, and the daemon records it and builds). These runs do
+not show what a collection does with a stage that is finished while the
+collection is running; [Limits](#limits) says what holds for it. Nothing
+is written to `/nix/store`, and only the temporary store is ever collected,
+deleted from or asked for its roots: every such command names it, and each
+test first asks Nix where the store of that name lies. Run it after an
+update of Nix: that a collection passes over a link to something that is
+not built, and keeps it once it is, is how Nix's collector works and not
+something its manual promises. It was run with Nix 2.34.8. Without a `nix`
+on `PATH` these tests are skipped, and a run that skipped them does not
+fail. They are skipped nowhere else: a Nix that cannot write the temporary
+store, or a daemon that does not come up, is a failure. A complete run is
+recognised by its result line: with `tests.test_features_program` as the
+only module of the command below, that line is `OK` and names no skipped
+test. A run that left tests out says so there: `OK (skipped=…)`, with
+their number. The tests with Nix read no `nix.conf` of the machine or of
+the user, and write nothing below your home folder. A run that Ctrl-C, a
+closed terminal or SIGTERM ends in the middle of a test ends what that test
+had started and removes its temporary folder. A `TMPDIR` whose name holds a
+double quote or a colon is a failure that says so.
 
 **The private stages as a whole.** They can be run with the network denied.
 `_NIX_TEST_NO_SANDBOX=1` is needed because macOS does not let Nix set up its
@@ -727,7 +1125,7 @@ says which kind it was given.
 training environment:
 
 ```bash
-"$(nix build "git+file://$PWD?exportIgnore=1#trainingPython" --no-link --print-out-paths)/bin/python" -m unittest tests.test_train_program tests.test_speech_program tests.test_private_stages tests.test_feature_stages tests.test_nix_stage_scripts tests.test_convert_recordings_to_pcm16 tests.test_package_model
+"$(nix build "git+file://$PWD?exportIgnore=1#trainingPython" --no-link --print-out-paths)/bin/python" -m unittest tests.test_train_program tests.test_speech_program tests.test_features_program tests.test_private_stages tests.test_feature_stages tests.test_nix_stage_scripts tests.test_convert_recordings_to_pcm16 tests.test_package_model
 ```
 
 `tests.test_train_program` and `tests.test_speech_program` run `nix/train.sh`
@@ -738,6 +1136,12 @@ starts a shell that has one. One test of `tests.test_train_program` needs
 the `chmod` of GNU coreutils, which the built `mww-train` uses and macOS
 does not have, and is skipped where `PATH` has none: with
 `nixpkgs#bash nixpkgs#coreutils` in that command the shell has both.
+
+`tests.test_features_program` runs `nix/features.py` against a stand-in for
+`nix` and `nix-store`, and against Nix itself as described above. It also
+reads this guide beside the program: the sentences that are quoted here
+from `mww-features`, the `pgrep` command and the statuses have to agree
+with it.
 
 `tests.test_private_stages` evaluates `nix/private-stages.nix` with the `nix`
 on `PATH`, with text files in place of recordings, and builds nothing. Its
@@ -911,8 +1315,8 @@ passed to `--personal` and `--negative`, or the files in `--out`. Delete them
 yourself.
 
 **The non-confidential data in `/nix/store`.** Remove the links you made
-(`./fetched`, `./train`, the folder given to `--roots`, any `result`), then
-run:
+(`./fetched`, `./features`, `./train`, the folders given to `--roots`, any
+`result`), then run:
 
 ```bash
 nix store gc
@@ -930,8 +1334,8 @@ The same command removes the copies Nix made of a flake's folder
 | Python environments: training, Piper and clip check, Qwen3 | `/nix/store` | the wheels and sources |
 | Speech piece, one per `chunkSize` clips and engine | `/nix/store` | phrase, engine, that engine's models and scripts |
 | Speech corpus: the pieces as one numbered folder | `/nix/store` | the pieces |
-| Feature plan, one per folder of positives: which clip belongs to which set, in which order | `/nix/store` | TTS positives, `make_features.py`, `feature_stages.py` |
-| Generated-speech features, `generatedFeatureStages` stages per folder of positives | `/nix/store` | the plan, TTS positives, augmentation corpora, the stage before, `make_features.py`, `feature_stages.py` |
+| Feature plan, one per folder of positives: which clip belongs to which set, in which order. A folder with `plan.json` and the link `corpus` | `/nix/store` | TTS positives, `make_features.py`, `feature_stages.py` |
+| Generated-speech features, `generatedFeatureStages` stages per folder of positives. Every stage but the last holds `.stage.json` and the link `.plan` beside its features | `/nix/store` | the plan, TTS positives, augmentation corpora, the stage before, `make_features.py`, `feature_stages.py` |
 | Check that the training can be assembled | `/nix/store` | the stage definitions and this training's arguments, as names |
 | Personal recordings as 16 kHz mono PCM16, trailing silence trimmed | private | `--personal` |
 | Personal features | private | trimmed recordings, augmentation corpora |
@@ -949,6 +1353,21 @@ whose inputs are the TTS positives, the augmentation corpora and
 `make_features.py`. The same holds for the boundary features with
 `boundaryFeatureStages = 0`.
 
+The link `corpus` in a plan leads to the corpus, and the link `.plan` in a
+stage to the folder of its plan. Nix takes each for a reference, and removes
+nothing that something in the store refers to. So a corpus stays in the
+store for as long as its plan does, and a plan for as long as a stage that
+links it: a chain goes on only with the corpus it began with
+([After a crash](#after-a-crash)). That holds for a corpus that is one path
+of `/nix/store` which the stages depend on, the kind that gets the link
+`corpus` in `--roots` ([Extract the features](#extract-the-features)). A
+store path that the training names as plain text is linked by its plan all
+the same, but Nix has no reference to it on record: a collection removes
+such a corpus beside its plan, and `nix store delete` of it is not refused.
+The last stage holds what the single stage holds, and refers to nothing.
+The boundary feature plan and its stages have neither link: the private
+store has no links at all, and nothing of this flake collects a part of it.
+
 A stage is given only the scripts it runs, so editing a script rebuilds the
 stages that use it and no others. `make_features.py`, `training_progress.py`
 and `voice_mix.py` are inputs of every feature set: a change to one of them
@@ -958,7 +1377,8 @@ both engines, so a change to it generates every speech piece again as well.
 The stage definitions are in `nix/tts-env.nix`, `nix/tts-corpus.nix`,
 `nix/training.nix` and `nix/generated-features.nix` (for `/nix/store`) and
 `nix/private-stages.nix` (for the private store). `mww-train` is
-`nix/train.sh`, and `mww-speech` is `nix/speech.sh`.
+`nix/train.sh`, `mww-speech` is `nix/speech.sh`, and `mww-features` is
+`nix/features.py`, which reads what `nix/feature-sets.nix` lists.
 
 ## Limits
 
@@ -966,8 +1386,71 @@ The stage definitions are in `nix/tts-env.nix`, `nix/tts-corpus.nix`,
   by a stage. They are inputs you provide.
 - The features of your recordings are one stage per folder. An interruption
   there repeats that folder's features, which takes minutes.
-- Finished feature stages have no link until `.#train` is built; see
+- Feature stages have links only where `mww-features` builds them. Built
+  for `.#train` without it, they have none until `./train` exists; see
   [After a crash](#after-a-crash) before collecting garbage.
+- The links of `mww-features` to stages that are not built rest on how
+  Nix's collector treats such a link. That was tried with Nix 2.34.8 in
+  stores of the tests' own, opened directly and through a daemon, which the
+  tests collect; no collection of `/nix/store` was run for it. See
+  [Check it yourself](#check-it-yourself).
+- A collection that was already running when a stage was finished may have
+  read the links before the stage was there, and has then passed that
+  stage's link over. It keeps the stage all the same in two cases. The Nix
+  that built the stage is still there when the collection asks the running
+  Nix processes what they hold, which it does a moment after it has read
+  the links (the time it takes to list the open files of every process on
+  the Mac). Or a Nix has linked the stage since, which is what the
+  program's two looks are for: on the first Ctrl-C, SIGTERM or SIGHUP it
+  has Nix link the newest output that the run has finished of each feature
+  set before it passes the signal on (its early look), and when the build
+  has ended it has Nix link every output of the feature sets that is in the
+  store once more (its last look; a run that found every output in the
+  store when it began had nothing to build, and takes none). When
+  everything is built, Nix's own links `feature-set`,
+  `feature-set-1`, … keep the last stage of each feature set as well.
+  Nothing keeps a stage where the Nix that built it had ended when the
+  collection asked, and the program has not linked the stage again before
+  that collection reached it: where the program and its Nix were both
+  killed (`kill -9`; a power cut is another matter, since no collection
+  outlives it), after Ctrl-\ (no look is taken behind it), after a signal
+  during the last look or a further one during the early look (it cuts the
+  last look short, and stops the early one), for a stage that Nix finished
+  after the early look and before that Nix ended, and for a build that
+  ended by itself a moment after a stage was finished. A terminal that is
+  closed counts as one signal in this, although its hangup can come twice:
+  the program takes the second SIGHUP of a run for the same hangup. What
+  such a collection takes are stages that were finished since it started,
+  and the same command builds on from the last stage that is left.
+  `keep-outputs = true` in `nix.conf` closes this, at the price that
+  [After a crash](#after-a-crash) names for that setting: the links then
+  keep the whole chain.
+- Three things at an interruption are faults of Nix 2.34.8 itself, which
+  the program cannot mend. None of them loses a stage that was finished
+  when the signal came.
+  - A signal that reaches Nix in the millisecond in which it starts the
+    builder of a stage does not stop that builder. Nix waits until the
+    stage has run to its end, and then throws it away; the program waits
+    with it, and pressing Ctrl-C again ends nothing. Where the store is
+    behind the daemon, as `/nix/store` is on a Mac, the program ends as
+    after any interruption while the stage runs on in the daemon, and the
+    next run of the same command waits without a word until that stage has
+    run to its end, then builds it again. Wait, or find the builder of that
+    stage and end it; behind the daemon that takes `sudo`, because the
+    builder runs as a build user.
+  - A second signal that reaches Nix just as it ends can make it crash:
+    behind `error: interrupted by the user` it then says
+    `Nix crashed. This is a bug.` with a stack trace, and macOS writes a
+    report of the crash. That is why the program sends a Nix one of SIGHUP,
+    SIGINT and SIGTERM and no second. If you see it all the same, there is
+    nothing to do: the same command continues.
+  - Where the first signal reaches Nix just before it begins to wait for
+    its builders, Nix takes note of it only when a builder next writes a
+    line or ends, and builds on until then. That moment is narrow: it is
+    read from the source of Nix, and no run has shown it. Pressing Ctrl-C
+    again changes nothing, because the program sends a Nix one such signal.
+    Ctrl-\ ends that Nix at once, at its price: no look at the links is
+    taken after it.
 - A change to `targetFaph` or to the calibration repeats the last stretch of
   detector training, because that stage also exports and calibrates.
 - A calibration that fails stops the training; the shell script packages the

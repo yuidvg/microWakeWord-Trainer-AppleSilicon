@@ -196,9 +196,10 @@ nix run github:yuidvg/microWakeWord-Trainer-AppleSilicon#trainProgram -- --priva
 
 The [Nix guide](docs/nix.md) shows the flake and covers
 [handling confidential recordings](docs/nix.md#confidential-recordings) and
-[deleting data](docs/nix.md#delete). It trains in three commands, which
-check the training in seconds first and keep the finished stages through a
-garbage collection; the single `nix run` above does neither.
+[deleting data](docs/nix.md#delete). Its commands check the training in
+seconds first, and keep every stage through a garbage collection that
+starts after the stage is finished; the single `nix run` above does
+neither.
 
 ## Your data and more help
 
