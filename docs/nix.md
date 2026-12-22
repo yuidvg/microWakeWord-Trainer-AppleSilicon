@@ -135,7 +135,7 @@ recordings or its private store where such a copy would take them; see
 **The size of this repository as an input.** The repository holds release
 builds of the Mac app, 844 MB. They are left out of archives
 (`.gitattributes`), and the `github:` input above is fetched as an archive:
-14 MB in the store. Nix's own git fetcher takes everything unless it is
+16 MB in the store. Nix's own git fetcher takes everything unless it is
 asked not to. To pin a local checkout to the same tree, with the same hash
 as the archive, write the input as
 `git+file:///path/to/checkout?rev=<rev>&exportIgnore=1`.
